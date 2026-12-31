@@ -7,11 +7,6 @@ run `git submodule update --init`.
 
 Metal for Darwin on a phone. It takes Metal's commands, Apple's compiled shaders and the textures, and hands them to an executor that does the work:
 
-| Executor | What it needs | State |
-|---|---|---|
-| Adreno | a GPU with the registers of `a6xx.hpp`, today the Adreno 642L | draws iOS 27 on the POCO X5 Pro |
-| The processor | nothing but the phone's cores | agrees with an Apple GPU on a Mac (`make compare`); draws iOS on the POCO X5 Pro with its GPU off, **slowly: 10 to 20 frames a second** |
-
 On the Adreno the engine writes PM4 command streams itself and submits them through the kernel (`iokit_transport.cpp`, `gpu.cpp`), with no Vulkan or OpenGL driver in between.
 
 ```
@@ -54,15 +49,12 @@ One full layer of 1080 by 2400, in milliseconds on an Apple M1 Pro (`compare --s
 | nine samples a pixel | 27 | 128 |
 | nine samples a pixel, half floats (a blur's own format) | | 174 |
 
-A phone's processor is several times slower. On the POCO X5 Pro (`gpu=0 metal=1`, 20 December 2026) a frame of the home screen took 85 to 160 ms, and what moves is not smooth: this is a way to see and use a phone whose GPU has no driver, not a replacement for one.
-
 Colours laid down whole, rows of pixels and images at their own size have short ways of their own. They give the same bytes as the long way: `processor_takes_short_ways_to_the_same_bytes` draws scenes at random both ways (`GPU_ROUNDS=N` for more of them), and `GPU_SHORT=0` turns the short ways off.
 
 What keeps it from harming the phone:
 
 - **Heat.** Once a second while it draws, the engine reads `hw.thermal` (it never writes it). Where the kernel slows the cores itself (`thermal=2`) that is left to it, until it can go no slower. Otherwise at `trip` the engine gives up one thread a look, and at `clear` it takes them back one at a time. At `critical` one thread is left. A phone with no thermometer the kernel can read gets half of its cores.
 - **A server that keeps dying.** When `backboardd` or `SpringBoard` has started on the processor four times within three minutes, the next start gets no device, and CoreAnimation's own software drawing is used until the next boot.
-- **The battery.** On a phone half of the cores draw, unless the boot argument `metal_threads=N` (1 to 16) says otherwise. With all seven the POCO X5 Pro stopped charging on its cable and restarted by itself after three minutes; why is not known. With three it drew about as fast and reached the end of its five minutes.
 - **A queue that grows.** A program may commit a frame before the last is drawn, and Metal lets 64 wait. Here a commit waits until two at most are ahead (`Transport::catchUp()`): on the first run on a phone, without that, a touch was seen 18 seconds later.
 
 `metal_fps=1` prints how many command buffers the processor drew, how long each took, with how many threads, what the battery gives meanwhile, and which shaders took the time.
