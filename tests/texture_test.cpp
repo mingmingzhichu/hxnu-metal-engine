@@ -1,15 +1,20 @@
 // Textures and samplers as objects: the layout rule (fdl6_layout's pitch and size for a linear 2D image), the row
 // conversion between the caller's stride and the GPU's, the two descriptors against literals, the sampler words
 // against literals, and every refusal by its sentence. Nothing here reaches a dispatch; compute_test does that.
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
-#include "hakios-metal/fake_gpu.hpp"
-#include "hakios-metal/texture.hpp"
+#include "adreno/fake_gpu.hpp"
+#include "core/texture.hpp"
+#include "pvrtc_blocks.hpp"
 #include "test.hpp"
 
-using namespace hakios::metal;
+using namespace gpu::engine;
 
 namespace {
 struct Rig {
@@ -79,6 +84,11 @@ TEST(texture_pitch_is_mesas_layout_rule) {
     CHECK(formatInfo(PixelFormat::kR32Float)->fmt6 == a6xx::FMT6_32_FLOAT && formatInfo(PixelFormat::kRGBA32Float)->fmt6 == a6xx::FMT6_32_32_32_32_FLOAT);
     CHECK(formatInfo(PixelFormat::kRGBA8UnormSrgb)->srgb && !formatInfo(PixelFormat::kRGBA8Unorm)->srgb);
     CHECK(formatInfo(PixelFormat::kBGRA8Unorm)->swap == a6xx::WXYZ && formatInfo(PixelFormat::kRGBA8Unorm)->swap == a6xx::WZYX);
+    // (KaleidoscopePoster, a wallpaper of iOS 27, asks for these two)
+    for (const auto& [plain, curved] : {std::pair{PixelFormat::kR8Unorm, PixelFormat::kR8UnormSrgb}, {PixelFormat::kRG8Unorm, PixelFormat::kRG8UnormSrgb}}) {
+        const FormatInfo *a = formatInfo(plain), *b = formatInfo(curved);
+        CHECK(b != nullptr && b->srgb && !a->srgb && a->fmt6 == b->fmt6 && a->bytesPerPixel == b->bytesPerPixel && a->swap == b->swap && !b->hasAlpha);
+    }
     // a format outside them is nobody's
     CHECK(formatInfo(PixelFormat(93)) == nullptr);   // RGB9E5Float
     // the integer ones, each its FMT and class: what tex_copy's lanes measured on the phone (probe 7g) rests on these
@@ -568,6 +578,56 @@ TEST(texture_levels_are_laid_out_as_fdl6_layout_does_it) {
     CHECK(has(why, "lies outside the 8 x 8 level 3 of the texture"));
 }
 
+// A level past the texture's, as an application's render pass may name one (MTLRenderPassAttachmentDescriptor.level,
+// an NSUInteger the plug-in hands through as it is, trusting the core to refuse it): Texture::level answers at once, with
+// the last level, and the caller refuses it. Level 0xffffffff walked the levels with a counter that could never pass
+// it -- the draw's default viewport asked for that level before the draw was refused, and the recording thread spun for
+// ever. Asked on a thread of its own here, so that the old walk fails this test instead of hanging the run. The
+// control: the last real level is itself, the depth texture's chain too.
+TEST(a_level_past_the_textures_is_answered_at_once_as_its_last) {
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = d.height = 64;
+    d.mipLevels = 3;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    TextureDesc zd = d;
+    zd.format = PixelFormat::kDepth32Float;
+    zd.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto t = Texture::make(r.gpu, d, &why);
+    auto z = t != nullptr ? Texture::make(r.gpu, zd, &why) : nullptr;
+    CHECK(z != nullptr);
+    if (z == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    for (const std::shared_ptr<Texture>& x : {t, z}) {
+        struct Answer {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            TextureLevel level{};
+        };
+        auto a = std::make_shared<Answer>();
+        std::thread([x, a] {
+            const TextureLevel L = x->level(~0u);
+            std::lock_guard<std::mutex> g(a->m);
+            a->level = L;
+            a->done = true;
+            a->cv.notify_all();
+        }).detach();
+        std::unique_lock<std::mutex> g(a->m);
+        CHECK(a->cv.wait_for(g, std::chrono::seconds(5), [&] { return a->done; }));
+        if (!a->done) continue;
+        const TextureLevel last = x->level(2);
+        CHECK_EQ(last.width, 16u);
+        CHECK_EQ(a->level.offset, last.offset);
+        CHECK_EQ(a->level.width, last.width);
+        CHECK_EQ(a->level.pitch, last.pitch);
+    }
+}
+
 // ASTC, a block format: fdl6 counts blocks (nblocksx * cpp, cpp 16 for a 128-bit block) and aligns the pitch to 64
 // blocks' worth, 1024 bytes, each level's pitch the first one's halved and aligned again, its rows the blocks down (the
 // last level's to 4). Worked out by hand for a 100 x 30 ASTC 4x4 of 3 levels: 25 blocks across is 400 bytes, 1024 aligned;
@@ -655,6 +715,10 @@ TEST(a_3d_texture_is_slices_of_a_2d_layout) {
     CHECK(memcmp(in, out, sizeof in) == 0);
     CHECK(!t->replaceSlices(0, 0, 0, 2, 4, 4, 2, in, 16, 64, &why));
     CHECK(has(why, "2 slices from 2 of a 3D texture 3 deep"));
+    // four rows 2^62 bytes apart are 2^64 bytes, which is 0 in 64 bits, and 64 is not less: refused all the same
+    CHECK(!t->replaceSlices(0, 0, 0, 0, 4, 4, 2, in, 1ull << 62, 64, &why));
+    CHECK(has(why, "bytesPerImage 64 is shorter than an image of 4 rows"));
+    CHECK(!t->readSlices(0, 0, 0, 0, 4, 4, 2, out, 1ull << 62, 64, &why));
 }
 
 // A 2D array, one level: its layers laid out as a 3D texture's slices (4096-aligned each), its descriptor the TP's 2D
@@ -774,11 +838,24 @@ TEST(a_multisample_depth_is_tiled_at_its_samples_cpp) {
     CHECK_EQ(a->bytesPerRow(), 512u);    // 100 * 4 to 256
     CHECK_EQ(m->bytesPerRow(), 2048u);   // 100 * 16 to 1024
     CHECK_EQ(m->buffer()->length(), 32u * 2048);   // 20 rows to 32, 64 KiB
-    // a stencil plane is not served multisampled, nor a multisample depth that is stored into
+    // a stencil plane beside a multisample depth: fdl6's layouts at cpp 16 and cpp 4 -- the depth plane as above, then the
+    // S8 plane at a pitch of 100 * 4 to 256 = 512, its 20 rows to 32 (aligned to 16): 16384 bytes, already 4096-aligned
+    TextureDesc ds = four;
+    ds.format = PixelFormat::kDepth32FloatStencil8;
+    {
+        auto t = Texture::make(r.gpu, ds, &why);
+        CHECK(t != nullptr);
+        if (t != nullptr) {
+            CHECK_EQ(t->bytesPerRow(), 2048u);
+            CHECK_EQ(t->depthPlaneBytes(), 32u * 2048);
+            CHECK_EQ(t->stencilOffset(), 32u * 2048);
+            CHECK_EQ(t->stencilPitch(), 512u);
+            CHECK_EQ(t->stencilPlaneBytes(), 32u * 512);
+            CHECK(t->buffer()->length() >= 32u * 2048 + 32u * 512);
+        }
+    }
+    // nor a multisample depth that is stored into
     TextureDesc bad = four;
-    bad.format = PixelFormat::kDepth32FloatStencil8;
-    CHECK(has(refusedMake(r, bad), "a multisample Depth32Float_Stencil8 texture"));
-    bad = four;
     bad.usage = kTextureUsageRenderTarget | kTextureUsageWrite;   // (read beside render target is taken, as sokol asks)
     CHECK(has(refusedMake(r, bad), "sampled too (5), not stored"));
     TextureDesc readToo = four;
@@ -937,6 +1014,29 @@ TEST(a_1d_array_is_stored_through_the_2d_image_of_its_layers) {
     const TexConst s2 = t2->storageDescriptor();
     CHECK_EQ((s2.dword[1] & A6XX_TEX_CONST_1_HEIGHT__MASK) >> A6XX_TEX_CONST_1_HEIGHT__SHIFT, 1u);
     CHECK(s2.dword[3] != 0);   // ARRAY_PITCH: the layered view
+}
+
+// a view of a swizzled texture reads through its swizzle: what it is of is the texture as its parent reads it
+TEST(a_view_of_a_swizzled_texture_keeps_its_swizzle) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.type = TextureType::k2DArray;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = d.height = 16;
+    d.depth = 2;
+    d.usage = kTextureUsageRead;
+    const uint8_t opaque[4] = {4, 3, 2, 1};   // blue, green, red, one
+    auto array = Texture::make(r.gpu, d, &why);
+    CHECK(array != nullptr);
+    if (array == nullptr) return;
+    auto swizzled = Texture::swizzled(array, opaque, &why);
+    auto layer = Texture::view(swizzled, PixelFormat::kRGBA8Unorm, TextureType::k2D, 0, 1, 1, 1, &why);
+    CHECK(layer != nullptr);
+    if (layer != nullptr) CHECK(memcmp(layer->swizzle(), opaque, 4) == 0);
+    auto plain = Texture::view(array, PixelFormat::kRGBA8Unorm, TextureType::k2D, 0, 1, 1, 1, &why);
+    const uint8_t identity[4] = {2, 3, 4, 5};
+    CHECK(plain != nullptr && memcmp(plain->swizzle(), identity, 4) == 0);
 }
 
 // The views Resident Evil 4 makes: a one-level 2D target as a one-slice 2D array, and a cube as a cube array of one
@@ -1117,8 +1217,8 @@ TEST(pvrtc_decodes_its_two_colours_its_modulation_and_its_block_order) {
     struct Case { uint32_t mod, colour; uint8_t want[4]; };
     const Case cases[] = {{0x00000000u, redBlue, {255, 0, 0, 255}},
                           {0xffffffffu, redBlue, {0, 0, 255, 255}},
-                          {0x55555555u, redBlue, {159, 0, 96, 255}},
-                          {0xaaaaaaaau, redBlue | 1u, {128, 0, 128, 0}}};
+                          {0x55555555u, redBlue, {159, 0, 95, 255}},
+                          {0xaaaaaaaau, redBlue | 1u, {127, 0, 127, 0}}};
     for (const Case& c : cases) {
         std::vector<uint8_t> data = blocks(4, c.mod, c.colour), rgba(8 * 8 * 4);
         decodePvrtc(data.data(), 8, 8, 4, rgba.data());
@@ -1142,7 +1242,7 @@ TEST(pvrtc_decodes_its_two_colours_its_modulation_and_its_block_order) {
     for (uint32_t by = 0; by < 4; by++) {
         for (uint32_t bx = 0; bx < 4; bx++) {
             const uint8_t* t = rgba.data() + ((by * 4 + 2) * 16 + bx * 4 + 2) * 4;
-            centres += t[0] == uint8_t(std::lround((bx * 7 + 3) * 255.0 / 31)) && t[1] == uint8_t(std::lround((by * 7 + 3) * 255.0 / 31));
+            centres += t[0] == (bx * 7 + 3) * 33 / 4 && t[1] == (by * 7 + 3) * 33 / 4;   // (5 bits widened: 8 v + v / 4)
         }
     }
     CHECK_EQ(centres, 16u);
@@ -1281,4 +1381,125 @@ TEST(a_stencil_view_reads_the_s8_plane) {
     z.format = PixelFormat::kDepth32Float;
     auto depthOnly = Texture::make(r.gpu, z, &why);
     CHECK(depthOnly != nullptr && Texture::view(depthOnly, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+}
+
+// a view of fewer levels has the stencil plane where the texture has it: past every depth level, not past the view's own
+TEST(a_view_of_fewer_levels_keeps_the_stencil_plane) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.format = PixelFormat::kDepth32FloatStencil8;
+    d.width = d.height = 64;
+    d.mipLevels = 4;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) return;
+    const uint8_t same[4] = {2, 3, 4, 5};
+    auto fewer = Texture::view(t, d.format, TextureType::k2D, 0, 2, 0, 1, &why);
+    auto array = Texture::view(t, d.format, TextureType::k2DArray, 0, 1, 0, 1, &why);
+    auto again = fewer != nullptr ? Texture::swizzled(fewer, same, &why) : nullptr;
+    CHECK(fewer != nullptr && array != nullptr && again != nullptr);
+    if (fewer == nullptr || array == nullptr || again == nullptr) return;
+    CHECK_EQ(fewer->stencilOffset(), t->stencilOffset());
+    CHECK_EQ(array->stencilOffset(), t->stencilOffset());
+    CHECK_EQ(again->stencilOffset(), t->stencilOffset());
+}
+
+// a depth array's layers are tiled as a depth texture is: no rows for the processor to write
+TEST(a_depth_arrays_layers_are_not_rows) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.type = TextureType::k2DArray;
+    d.format = PixelFormat::kDepth32Float;
+    d.width = d.height = 16;
+    d.depth = 3;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) return;
+    std::vector<float> rows(16 * 16, 0.5f);
+    CHECK(!t->replaceSlices(0, 0, 0, 1, 16, 16, 1, rows.data(), 64, 1024, &why));
+    CHECK(has(why, "tiled"));
+    CHECK(!t->readSlices(0, 0, 0, 1, 16, 16, 1, rows.data(), 64, 1024, &why));
+    CHECK(has(why, "tiled"));
+}
+
+// a cube's face of PVRTC is its blocks, decoded as a 2D texture's level is
+// What an M1 Pro's GPU read of the same blocks, every mode of both formats among them (tests/metal/pvrtc.mm --sums)
+TEST(pvrtc_decodes_to_what_an_apple_gpu_reads) {
+    for (const auto& [bpp, sum] : {std::pair<uint32_t, uint64_t>{4, 0xa2551596b99601acull}, {2, 0xc44a28cd1cff329cull}}) {
+        std::vector<uint8_t> rgba(64 * 64 * 4);
+        decodePvrtc(pvrtcTestBlocks(64, bpp).data(), 64, 64, bpp, rgba.data());
+        CHECK_EQ(pvrtcTestSum(rgba), sum);
+    }
+}
+
+// An RGB format is opaque whatever alpha its blocks hold; an RGBA one is what they say
+TEST(pvrtc_without_alpha_is_opaque) {
+    Rig r;
+    std::string why;
+    const std::vector<uint8_t> blocks = pvrtcTestBlocks(16, 4);
+    std::vector<uint8_t> decoded(16 * 16 * 4), got(16 * 16 * 4);
+    decodePvrtc(blocks.data(), 16, 16, 4, decoded.data());
+    for (PixelFormat format : {PixelFormat::kPVRTC_RGBA_4BPP, PixelFormat::kPVRTC_RGB_4BPP}) {
+        TextureDesc d;
+        d.format = format;
+        d.width = d.height = 16;
+        d.usage = kTextureUsageRead;
+        auto t = Texture::make(r.gpu, d, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) return;
+        CHECK(t->replace(0, 0, 0, 16, 16, blocks.data(), 0, &why) && t->read(0, 0, 0, 16, 16, got.data(), 64, &why));
+        std::vector<uint8_t> want = decoded;
+        for (size_t i = 3; format == PixelFormat::kPVRTC_RGB_4BPP && i < want.size(); i += 4) want[i] = 255;
+        CHECK(got == want);
+    }
+    CHECK(decoded[3] != 255 || decoded[7] != 255 || decoded[11] != 255);   // (there was an alpha to lose)
+}
+
+TEST(a_cubes_faces_are_written_in_pvrtc) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.type = TextureType::kCube;
+    d.format = PixelFormat::kPVRTC_RGBA_4BPP;
+    d.width = d.height = 16;
+    d.depth = 6;
+    d.mipLevels = 2;
+    d.usage = kTextureUsageRead;
+    auto cube = Texture::make(r.gpu, d, &why);
+    CHECK(cube != nullptr);
+    if (cube == nullptr) return;
+    std::vector<uint8_t> blocks(16 * 8), want(16 * 16 * 4), got(16 * 16 * 4), other(16 * 16 * 4, 1);
+    for (size_t i = 0; i < blocks.size(); i++) blocks[i] = uint8_t(i * 37 + 11);
+    CHECK(cube->replaceSlices(0, 0, 0, 4, 16, 16, 1, blocks.data(), 0, 0, &why));
+    decodePvrtc(blocks.data(), 16, 16, 4, want.data());
+    CHECK(cube->readSlices(0, 0, 0, 4, 16, 16, 1, got.data(), 64, 1024, &why));
+    CHECK(got == want);
+    CHECK(cube->readSlices(0, 0, 0, 3, 16, 16, 1, other.data(), 64, 1024, &why));
+    CHECK(other == std::vector<uint8_t>(16 * 16 * 4, 0));
+    // the level below, and what is no whole level; what it reads of the caller's memory is its blocks
+    CHECK(cube->replaceSlices(1, 0, 0, 5, 8, 8, 1, blocks.data(), 0, 0, &why));
+    CHECK(!cube->replaceSlices(0, 0, 0, 4, 8, 8, 1, blocks.data(), 32, 256, &why));
+    CHECK(!cube->replaceSlices(0, 0, 0, 6, 16, 16, 1, blocks.data(), 0, 0, &why));
+    uint64_t bytes = 0;
+    CHECK(cube->sourceBytes(16, 16, 1, 0, 0, &bytes));
+    CHECK_EQ(bytes, 16u * 8);
+}
+
+// the same sampler asked for twice is one sampler, and one that differs in anything another
+TEST(samplers_alike_are_one) {
+    std::string why;
+    SamplerDesc d;
+    d.lodMaxClamp = 7.25f;
+    Sampler a, b, c;
+    CHECK(makeSampler(d, &a, &why) && makeSampler(d, &b, &why));
+    CHECK_EQ(a.id, b.id);
+    d.rAddress = 2;
+    CHECK(makeSampler(d, &c, &why));
+    CHECK(c.id != a.id);
+    CHECK(samplerById(a.id) != nullptr && samplerById(a.id)->desc.rAddress == 0);
+    CHECK(samplerById(c.id) != nullptr && samplerById(c.id)->desc.rAddress == 2);
 }

@@ -1,6 +1,6 @@
-// The compiler inside the driver against the compiler outside it: each tools/kernels/*.ll compiled here must be, field
-// for field and word for word, the fixture tools/mesa/ir3-dump.patch had Mesa's ir3_compiler write (tests/fixtures/
-// *_air.hpp) -- the texture fields included, which hold the core's walk of the NIR (src/compiler.cpp) to the patch's.
+// The compiler inside the driver against the compiler outside it: each tests/shaders/*.ll compiled here must be, field
+// for field and word for word, the fixture compiler/mesa/ir3-dump.patch had Mesa's ir3_compiler write (tests/fixtures/
+// *_air.hpp) -- the texture fields included, which hold the core's walk of the NIR (compiler/compiler.cpp) to the patch's.
 // Without Mesa's libraries in the build (no MESA_BUILD) the compiler is a refusal, and that is checked instead.
 #include <atomic>
 #include <thread>
@@ -8,16 +8,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-#include "hakios-metal/compiler.hpp"
-#include "hakios-metal/command.hpp"
-#include "hakios-metal/fake_gpu.hpp"
-#include "hakios-metal/gpu.hpp"
+#include "compiler/shader_cache.hpp"
+#include "compiler/compiler.hpp"
+#include "core/command.hpp"
+#include "adreno/fake_gpu.hpp"
+#include "core/gpu.hpp"
 #include "fixtures/argbuf_res_air.hpp"
-#include "hakios-metal/hakios_metal.h"
+#include "gpu/gpu.h"
 #include "fixtures/fill_id_air.hpp"
 #include "fixtures/tex_copy_air.hpp"
 #include "fixtures/tex_fill_air.hpp"
@@ -39,13 +41,13 @@
 #include "fixtures/tri_upos_vs_air.hpp"
 #include "fixtures/tri_dpos_vs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
-#include "hakios-metal/a6xx.hpp"
+#include "adreno/a6xx.hpp"
 #include "test.hpp"
 
-using namespace hakios::metal;
+using namespace gpu::engine;
 
 namespace {
-// the bitcode llvm-as made of tools/kernels/NAME.ll (tools/kernels.mk: out/host/kernels/NAME.bc), when it is there
+// the bitcode llvm-as made of tests/shaders/NAME.ll (tools/kernels.mk: out/host/kernels/NAME.bc), when it is there
 std::vector<uint8_t> bitcodeOf(const char* name) {
     std::vector<uint8_t> bytes;
     std::string path = std::string("out/host/kernels/") + name + ".bc";
@@ -219,8 +221,8 @@ TEST(a_pointer_phi_into_one_buffer_compiles) {
     if (k) CHECK_EQ(k->kernel.numSsbos, 2u);
 }
 
-// The three texture kernels: the fixture writer's walk of the NIR (tools/mesa/ir3-dump.patch) and the core's
-// (src/compiler.cpp) must name the same slots, dimensions, element classes, widths and samplers, or the dispatch
+// The three texture kernels: the fixture writer's walk of the NIR (compiler/mesa/ir3-dump.patch) and the core's
+// (compiler/compiler.cpp) must name the same slots, dimensions, element classes, widths and samplers, or the dispatch
 // would bind a kernel compiled on the phone otherwise than the one the fixture describes
 TEST(compiler_matches_the_texture_fixtures) {
     if (!hasCompiler()) {
@@ -425,7 +427,7 @@ TEST(compiler_reads_the_sampling_kernel_off_the_nir) {
 
 // --- the vertex and fragment stages ----------------------------------------------------------------------------------------
 namespace {
-// NAME.ll compiled here as a Stage against its fixture B (tools/mesa/ir3-dump.patch's emit_stage_fields): the Kernel part
+// NAME.ll compiled here as a Stage against its fixture B (compiler/mesa/ir3-dump.patch's emit_stage_fields): the Kernel part
 // field for field as above, then every field of render.hpp's Stage. Returns the compiled stage, shared, for the link tests.
 std::shared_ptr<CompiledStage> compareStageWithFixture(const char* name, const Stage& b, const char* entry, const char* needle) {
     std::vector<uint8_t> bc = bitcodeOf(name);
@@ -461,11 +463,11 @@ std::shared_ptr<CompiledStage> compareStageWithFixture(const char* name, const S
     for (uint32_t i = 0; i < kMaxStageOutputs; i++) {
         const StageOutput& x = a.outputs[i];
         const StageOutput& y = b.outputs[i];
-        bool same = x.slot == y.slot && x.regid == y.regid && x.half == y.half && x.pad == y.pad;
+        bool same = x.slot == y.slot && x.regid == y.regid && x.half == y.half && x.element == y.element;
         CHECK(same);
         if (!same) {
-            std::fprintf(stderr, "  %s: output %u compiled {%u, 0x%02x, %u, %u}, fixture {%u, 0x%02x, %u, %u}\n", name, i, x.slot, x.regid, x.half, x.pad,
-                         y.slot, y.regid, y.half, y.pad);
+            std::fprintf(stderr, "  %s: output %u compiled {%u, 0x%02x, %u, %u}, fixture {%u, 0x%02x, %u, %u}\n", name, i, x.slot, x.regid, x.half, x.element,
+                         y.slot, y.regid, y.half, y.element);
         }
     }
     CHECK_EQ(a.numAttributes, b.numAttributes);
@@ -515,6 +517,7 @@ std::shared_ptr<CompiledStage> compareStageWithFixture(const char* name, const S
         }
     }
     CHECK_EQ(a.prefetchEndOfQuad, b.prefetchEndOfQuad);
+    CHECK_EQ(a.earlyTests, b.earlyTests);
     // the pads a fixture writes as zeros
     for (uint32_t i = 0; i < 3; i++) CHECK_EQ(a.pad0[i], 0u);
     for (uint32_t i = 0; i < 3; i++) CHECK_EQ(a.pad1[i], 0u);
@@ -665,6 +668,40 @@ TEST(compiler_matches_the_stage_fixtures) {
         for (uint32_t i = 0; i < fbFs->stage.numInputs; i++) layer |= fbFs->stage.inputs[i].slot == 22;   // VARYING_SLOT_LAYER
         CHECK(!layer);
     }
+    // what a fetch reads may reach the output to its own attachment alone (ownFetch), or another's as well
+    for (const auto& [name, own] : {std::pair<const char*, bool>{"tri_fb_own_fs", true}, {"tri_fb_cross_fs", false}, {"tri_fb_fs", true}}) {
+        std::vector<uint8_t> bc = bitcodeOf(name);
+        std::string why;
+        std::shared_ptr<CompiledStage> s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       %s: %s\n", name, why.c_str());
+        if (s) CHECK_EQ(ownFetch(s->stage.k.textures[0]), own);
+        // (and kept by the cache)
+        auto back = s ? stageOfCache(cacheBytes(*s)) : nullptr;
+        if (s) CHECK(back != nullptr && ownFetch(back->stage.k.textures[0]) == own);
+    }
+    // the same fetch compiled for a 4x target: txf_ms (isamm) of the sample the stage runs for, from a 2D multisample slot,
+    // the stage run once a sample -- not a 2D texel fetch at the pixel, which reads the samples side by side as pixels
+    {
+        std::vector<uint8_t> bc = bitcodeOf("tri_fb_fs");
+        std::string why;
+        std::shared_ptr<CompiledStage> s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 4);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       tri_fb_fs for 4 samples: %s\n", why.c_str());
+        if (s) {
+            CHECK_EQ(uint32_t(s->stage.k.textures[0].fbTarget), 1u);
+            CHECK_EQ(uint32_t(s->stage.k.textures[0].dim), uint32_t(kTexDimMS));
+            CHECK_EQ(uint32_t(s->stage.perSamp), 1u);
+            CHECK(s->stage.sampleIdRegid != uint32_t(a6xx::kRegidNone));
+            CHECK(s->listing.find("isamm") != std::string::npos);
+            if (s->listing.find("isamm") == std::string::npos) std::printf("%s\n", s->listing.c_str());
+        }
+        std::shared_ptr<CompiledStage> one = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 1);
+        if (one) {
+            CHECK_EQ(uint32_t(one->stage.k.textures[0].dim), uint32_t(kTexDim2D));
+            CHECK_EQ(uint32_t(one->stage.perSamp), 0u);
+        }
+    }
     // a framebuffer fetch beside the front end's null texture (CoreAnimation's fixed_frag_lph_cpf): the null slot sits
     // high in the table, and the fetch takes the lowest free slot, not one past the highest -- which ran past 16
     {
@@ -775,7 +812,7 @@ TEST(compiler_matches_the_stage_fixtures) {
     }
     // the varyings' names: the VS side carries the mangled name the front end recorded, VAR0 first; the FS side is
     // left empty because air_shader_info only has air.arg_name ("color") for it, which cannot match the VS's string
-    // (src/compiler.cpp says so; air-vs-fs.md's varying-names gap)
+    // (compiler/compiler.cpp says so; air-vs-fs.md's varying-names gap)
     if (colorVs != nullptr) {
         CHECK_EQ(colorVs->varyingNames.size(), size_t(1));
         if (!colorVs->varyingNames.empty()) CHECK(colorVs->varyingNames[0] == "generated(5colorDv4_f)");
@@ -945,9 +982,8 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     m->stage.fbRead = 1;   // a framebuffer fetch is the draw's to serve now (its slot is checked there): the pipeline links
     CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.perSamp = 1;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs runs per sample: no multisampling is served");
+    m->stage.perSamp = 1;   // a stage that runs once a sample (one reading a multisample target): the draw sets PER_SAMP_MODE
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
     m->stage.dualSrcBlend = 1;   // links: the draw takes the second colour as the blend's second source
     CHECK(link(vs, m) != nullptr);
@@ -960,7 +996,7 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     CHECK(link(vs, m) != nullptr);
     // the colour class the other way: an integer output (what a uint4 return reads as) into the float format, and into R32Uint
     m = copyOf(fs);
-    m->stage.outputs[0].pad = kElemUint;
+    m->stage.outputs[0].element = kElemUint;
     CHECK(link(vs, m) == nullptr);
     expectRefusal(why, "the fragment stage tri_flat_fs returns integers into RGBA8Unorm, which holds floats");
     CHECK(link(vs, m, PixelFormat::kR32Uint) != nullptr);
@@ -1251,9 +1287,9 @@ TEST(the_layout_of_an_argument_buffer_comes_from_the_metadata) {
     expectRefusal(why, "argbuf_res has no argument buffer at buffer index 1 (its sets: [0]; 4 resources read)");
     // the C API, with arrays shorter than the set: the count says so
     unsigned ids[2] = {9, 9}, offsets[2] = {9, 9};
-    CHECK_EQ(hakios_metal_argument_buffer_layout(bc.data(), bc.size(), 0, ids, offsets, 2), 4);
+    CHECK_EQ(gpu_argument_buffer_layout(bc.data(), bc.size(), 0, ids, offsets, 2), 4);
     CHECK(ids[0] == 0 && ids[1] == 1 && offsets[0] == 0 && offsets[1] == 8);
-    CHECK_EQ(hakios_metal_argument_buffer_layout(bc.data(), bc.size(), 1, ids, offsets, 2), -1);
+    CHECK_EQ(gpu_argument_buffer_layout(bc.data(), bc.size(), 1, ids, offsets, 2), -1);
 }
 
 // Argument buffers: argbuf_res takes its output buffer, a sampler and two textures as the members of one set at
@@ -1344,6 +1380,140 @@ TEST(a_stage_compiled_for_its_constant_buffer_reads_none_of_it) {
     CHECK(other != nullptr && other->listing.find("c0.x") != std::string::npos);
 }
 
+// What a stage's control flow depends on in its constant buffer, and a specialisation that folds that alone: tri_cloop_fs
+// adds the float4 at bytes 16 to 31 as many times as the uint at bytes 0 to 3 says. The loop's bound is a control byte,
+// the float4 is not; compiled for n = 3 with only the control bytes known, the stage reads the float4 from the buffer
+// (c1) and no longer the bound (c0.x) -- and two buffers that differ in the float4 alone are one stage in the cache.
+TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: no control bytes said)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_cloop_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::vector<uint8_t> mask;
+    std::string why;
+    CHECK(knownBufferControlBytes(bc.data(), bc.size(), {}, 0, 32, &mask, &why));
+    if (mask.size() != 32) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    for (size_t i = 0; i < 32; i++) {
+        if (i < 4) CHECK_EQ(mask[i], 1u);
+        else CHECK_EQ(mask[i], 0u);
+    }
+    uint8_t bytes[32] = {};
+    const uint32_t n = 3;
+    const float a[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    memcpy(bytes, &n, 4);
+    memcpy(bytes + 16, a, 16);
+    KnownBuffer known;
+    known.binding = 0;
+    known.bytes.assign(bytes, bytes + 32);
+    known.fold = mask;
+    auto part = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    CHECK(part != nullptr);
+    if (part == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK(part->listing.find("c1.") != std::string::npos || part->listing.find("c4") != std::string::npos);   // (the float4, read)
+    CHECK(part->listing.find("0x3e800000") == std::string::npos);                                                  // (not folded)
+    // every byte known, as before: nothing read at all
+    known.fold.clear();
+    auto whole = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    CHECK(whole != nullptr && whole->stage.k.constlen == 0);
+    // the cache's name: the float4 changed, the control bytes not -- one stage; the bound changed -- another
+    setenv("GPU_CACHE_SEED", "/nonexistent", 1);
+    known.fold = mask;
+    const std::string first = stageCacheFileName(bc.data(), bc.size(), {}, 0, &known);
+    known.bytes[16] ^= 0x40;
+    CHECK(stageCacheFileName(bc.data(), bc.size(), {}, 0, &known) == first);
+    known.bytes[0] = 4;
+    CHECK(stageCacheFileName(bc.data(), bc.size(), {}, 0, &known) != first);
+    unsetenv("GPU_CACHE_SEED");
+}
+
+// Three specialisations of one module at once, as the plug-in's three queues start them: one thread translates the
+// module and the two others wait for it and take copies (compiler.cpp: translatedAgain), and each comes out with its own
+// buffer's values -- a copy that carried another's folded values, or a thread that took a half-made one, would show
+// another's constant or none. (A constant the function does not declare makes the module's key one no test has used.)
+TEST(specialisations_of_one_module_at_once_each_fold_their_own_buffer) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: no specialisation ran)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_cflat_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const FunctionConstants fresh = {FunctionConstant{97, 0x5eed}};
+    const float values[3] = {0.125f, 0.375f, 0.625f};
+    std::string listings[3];
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 3; i++) {
+        threads.emplace_back([&, i] {
+            const float c[4] = {values[i], values[i], values[i], 1.0f};
+            KnownBuffer known;
+            known.binding = 0;
+            known.bytes.assign(reinterpret_cast<const uint8_t*>(c), reinterpret_cast<const uint8_t*>(c) + 16);
+            std::string why;
+            auto st = compileStage(bc.data(), bc.size(), &why, fresh, 0, &known);
+            listings[i] = st != nullptr ? st->listing : "REFUSED: " + why;
+        });
+    }
+    for (auto& t : threads) t.join();
+    const char* hex[3] = {"0x3e000000", "0x3ec00000", "0x3f200000"};
+    const char* dec[3] = {"0.125000", "0.375000", "0.625000"};
+    for (int i = 0; i < 3; i++) {
+        CHECK(listings[i].find("c0.") == std::string::npos);
+        CHECK(listings[i].find(hex[i]) != std::string::npos || listings[i].find(dec[i]) != std::string::npos);
+        for (int j = 0; j < 3; j++) {
+            if (j != i) CHECK(listings[i].find(hex[j]) == std::string::npos && listings[i].find(dec[j]) == std::string::npos);
+        }
+    }
+}
+
+// Many at once from a translation that is kept already: each thread copies it while the others do, and none may write
+// it. tri_cloop_fs goes round its loop as many times as the buffer says, so its folding takes branches away; what the
+// threads make is, word for word, what one thread makes.
+TEST(specialisations_made_at_once_are_those_made_one_after_another) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: no specialisation ran)\n");
+        return;
+    }
+    const std::vector<uint8_t> bc = bitcodeOf("tri_cloop_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    constexpr uint32_t kCount = 24;
+    const auto make = [&](uint32_t n) {
+        const float a[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        KnownBuffer known;
+        known.binding = 0;
+        known.bytes.assign(32, 0);
+        memcpy(known.bytes.data(), &n, 4);
+        memcpy(known.bytes.data() + 16, a, 16);
+        std::string why;
+        auto st = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+        return st != nullptr ? st->words : std::vector<uint32_t>{};
+    };
+    std::vector<uint32_t> alone[kCount], together[kCount];
+    for (uint32_t n = 0; n < kCount; n++) alone[n] = make(n);
+    std::atomic<uint32_t> next{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 6; i++) {
+        threads.emplace_back([&] {
+            for (uint32_t n; (n = next++) < kCount;) together[n] = make(n);
+        });
+    }
+    for (std::thread& t : threads) t.join();
+    for (uint32_t n = 0; n < kCount; n++) {
+        CHECK(!alone[n].empty());
+        CHECK(together[n] == alone[n]);
+    }
+    CHECK(alone[1] != alone[2]);
+}
+
 TEST(a_stage_compiled_without_the_preamble_is_taken_only_when_it_spills_less) {
     Kernel with{}, without{};
     with.pvtmemSize = 512, with.maxReg = 47;
@@ -1374,10 +1544,39 @@ TEST(a_stage_that_writes_its_device_buffers_is_told_from_one_that_reads_them) {
     CHECK(writes != nullptr && writes->writesMemory);
 }
 
-// The compiled-stage cache (compileStage, HAKIOS_METAL_CACHE and HAKIOS_METAL_CACHE_SEED): a stage compiled once is
+// The compiled-stage cache (compileStage, GPU_CACHE and GPU_CACHE_SEED): a stage compiled once is
 // filed in the writable directory and comes back word for word; filed instead in a read-only seed directory (the
 // system image's, from an earlier boot) it is found there, after a seed that does not exist, and nothing is compiled
 // or written into the writable directory -- the window server's first minute without its 66 to 103 compiles
+// A stage that calls a visible function it only declares (linked_fs: `custom_fn.MTL_VISIBLE_FN_REF`, as RenderBox's
+// custom effects do) compiles with the function linked by its name, and is refused without it -- by that name, or
+// with only a function of another name linked. (linked_fs.ll runs it on softpipe with air_run.)
+TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: nothing linked)\n");
+        return;
+    }
+    std::vector<uint8_t> fs = bitcodeOf("linked_fs"), fn = bitcodeOf("linked_fn");
+    CHECK(!fs.empty() && !fn.empty());
+    if (fs.empty() || fn.empty()) return;
+    std::string why;
+    CHECK(compileStage(fs.data(), fs.size(), &why) == nullptr);
+    CHECK(why.find("links as custom_fn") != std::string::npos);
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", fn}});
+        why.clear();
+        std::shared_ptr<CompiledStage> s = compileStage(fs.data(), fs.size(), &why);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       %s\n", why.c_str());
+    }
+    {
+        LinkedScope scope({LinkedFunction{"other_fn", fn}});
+        why.clear();
+        CHECK(compileStage(fs.data(), fs.size(), &why) == nullptr);
+        CHECK(why.find("1 linked") != std::string::npos);
+    }
+}
+
 TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     if (!hasCompiler()) {
         std::printf("       (no compiler in this build: the cache did not run)\n");
@@ -1386,7 +1585,7 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
     CHECK(!bc.empty());
     if (bc.empty()) return;
-    char base[] = "/tmp/hakios-metal-cache-test-XXXXXX";
+    char base[] = "/tmp/gpu-cache-test-XXXXXX";
     CHECK(mkdtemp(base) != nullptr);
     const std::string writable = std::string(base) + "/w", seed = std::string(base) + "/seed", other = std::string(base) + "/o";
     for (const std::string& d : {writable, seed, other}) CHECK(mkdir(d.c_str(), 0755) == 0);
@@ -1401,23 +1600,31 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
         return out;
     };
     std::string why;
-    setenv("HAKIOS_METAL_CACHE", writable.c_str(), 1);
-    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    setenv("GPU_CACHE", writable.c_str(), 1);
+    unsetenv("GPU_CACHE_SEED");
+    // (asked for as the cache holds it alone -- compileStageCached, what a draw may wait for -- before it is there: nothing,
+    // and nothing compiled or filed)
+    CHECK(compileStageCached(bc.data(), bc.size()) == nullptr);
+    CHECK(files(writable).empty());
     auto first = compileStage(bc.data(), bc.size(), &why);
     CHECK(first != nullptr);
     const std::vector<std::string> filed = files(writable);
     CHECK_EQ(filed.size(), size_t(1));
+    {
+        auto cached = compileStageCached(bc.data(), bc.size());
+        CHECK(cached != nullptr && first != nullptr && cached->words == first->words);
+    }
     auto again = compileStage(bc.data(), bc.size(), &why);
     CHECK(again != nullptr && first != nullptr && again->words == first->words && again->stage.k.numWords == first->stage.k.numWords);
     if (filed.size() == 1) {
         CHECK(rename((writable + "/" + filed[0]).c_str(), (seed + "/" + filed[0]).c_str()) == 0);
-        setenv("HAKIOS_METAL_CACHE", other.c_str(), 1);
-        setenv("HAKIOS_METAL_CACHE_SEED", (std::string(base) + "/none:" + seed).c_str(), 1);
+        setenv("GPU_CACHE", other.c_str(), 1);
+        setenv("GPU_CACHE_SEED", (std::string(base) + "/none:" + seed).c_str(), 1);
         auto seeded = compileStage(bc.data(), bc.size(), &why);
         CHECK(seeded != nullptr && first != nullptr && seeded->words == first->words);
         CHECK(files(other).empty());   // found in the seed: not compiled, so not written
         // a seed only, no writable directory: still read
-        unsetenv("HAKIOS_METAL_CACHE");
+        unsetenv("GPU_CACHE");
         auto only = compileStage(bc.data(), bc.size(), &why);
         CHECK(only != nullptr && first != nullptr && only->words == first->words);
         // and a damaged stage in the seed is not taken: compiled instead
@@ -1429,16 +1636,106 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
             CHECK(ftruncate(fileno(f), n - 3) == 0);
             fclose(f);
         }
-        setenv("HAKIOS_METAL_CACHE", other.c_str(), 1);
+        setenv("GPU_CACHE", other.c_str(), 1);
         auto recompiled = compileStage(bc.data(), bc.size(), &why);
         CHECK(recompiled != nullptr && first != nullptr && recompiled->words == first->words);
         CHECK_EQ(files(other).size(), size_t(1));
     }
-    unsetenv("HAKIOS_METAL_CACHE");
-    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    unsetenv("GPU_CACHE");
+    unsetenv("GPU_CACHE_SEED");
     for (const std::string& d : {writable, seed, other}) {
         for (const std::string& n : files(d)) remove((d + "/" + n).c_str());
         rmdir(d.c_str());
+    }
+    rmdir(base);
+}
+
+TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
+    // The cache's files are read back as they lie: a count that its file cannot hold (four billion words) was a vector
+    // resized to it before anything was checked, and a Stage past compileStage's limits (1000 inputs, which the draw
+    // walks in an array of 34) was handed to the draw. Each is compiled again now, as is a file that someone other than
+    // this user or root may write.
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/gpu-cache-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    setenv("GPU_CACHE", base, 1);
+    unsetenv("GPU_CACHE_SEED");
+    std::string why;
+    auto first = compileStage(bc.data(), bc.size(), &why);
+    CHECK(first != nullptr);
+    std::string file;
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') file = std::string(base) + "/" + e->d_name;
+        }
+        closedir(dir);
+    }
+    CHECK(!file.empty());
+    // the file as compileStage wrote it, with N bytes at AT replaced and the sum it ends with (shader_cache.cpp: sumOf) made
+    // right again: what is refused below is what the file says, and not that it was damaged
+    auto patched = [&](long at, const void* bytes, size_t n) {
+        std::string all;
+        FILE* f = fopen(file.c_str(), "rb");
+        CHECK(f != nullptr);
+        if (f == nullptr) return;
+        char part[4096];
+        for (size_t got; (got = fread(part, 1, sizeof(part), f)) != 0;) all.append(part, got);
+        fclose(f);
+        CHECK(all.size() > 8 && size_t(at) + n <= all.size() - 8);
+        if (all.size() <= 8 || size_t(at) + n > all.size() - 8) return;
+        memcpy(&all[size_t(at)], bytes, n);
+        uint64_t sum = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < all.size() - 8; i++) sum = (sum ^ uint8_t(all[i])) * 0x100000001b3ull;
+        memcpy(&all[all.size() - 8], &sum, 8);
+        f = fopen(file.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f == nullptr) return;
+        CHECK_EQ(fwrite(all.data(), 1, all.size(), f), all.size());
+        fclose(f);
+    };
+    const long words = long(4 + sizeof(Stage));                       // (the magic, the Stage, then the words' count)
+    const long inputs = long(4 + offsetof(Stage, numInputs));
+    if (first != nullptr && !file.empty()) {
+        const uint32_t huge = 0xfffffff0u, many = 1000;
+        patched(words, &huge, 4);
+        auto a = compileStage(bc.data(), bc.size(), &why);
+        CHECK(a != nullptr && a->words == first->words);
+        patched(inputs, &many, 4);
+        auto b = compileStage(bc.data(), bc.size(), &why);
+        CHECK(b != nullptr && b->stage.numInputs == first->stage.numInputs && b->words == first->words);
+        // a stage with a name of its own, good in every other way, in a file others may write: not taken
+        auto c = compileStage(bc.data(), bc.size(), &why);   // (from the file written just now)
+        CHECK(c != nullptr && c->name == first->name);
+        // (the file ends with the name and the listing, each after its length, and the sum)
+        struct stat st;
+        CHECK(stat(file.c_str(), &st) == 0);
+        const long at = long(st.st_size) - 8 - long(first->listing.size()) - 4 - long(first->name.size());
+        CHECK(!first->name.empty());
+        if (!first->name.empty()) {
+            const char other = first->name[0] == 'x' ? 'y' : 'x';
+            patched(at, &other, 1);
+            auto mine = compileStage(bc.data(), bc.size(), &why);
+            CHECK(mine != nullptr && mine->name != first->name);   // (this user's own file: taken, the name with it)
+            // (written to again once it is open to others: the stage read while it was not is kept in memory, and stays good)
+            CHECK(chmod(file.c_str(), 0666) == 0);
+            const char another = first->name[0] == 'z' ? 'w' : 'z';
+            patched(at, &another, 1);
+            auto open = compileStage(bc.data(), bc.size(), &why);
+            CHECK(open != nullptr && open->name == first->name);
+        }
+    }
+    unsetenv("GPU_CACHE");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') remove((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
     }
     rmdir(base);
 }

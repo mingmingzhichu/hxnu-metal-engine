@@ -4,28 +4,35 @@
 // change exactly its registers; then draws that complete on the fake, whose checks are read back through lastDraw, and
 // for every one of the fake's checks a mutation twin it refuses, by its sentence (compute_test's Encoded/Raw shape).
 // The fake rasterizes nothing: coverage, the edge rule, the y orientation and the bytes are the phone's
-// (hakios-metal-probe stage 9).
+// (gpu-probe stage 9).
 //
 // SPDX-License-Identifier: MIT
+#include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <vector>
 
-#include "hakios-metal/a6xx.hpp"
-#include "hakios-metal/command.hpp"
-#include "hakios-metal/fake_gpu.hpp"
-#include "hakios-metal/render.hpp"
-#include "hakios-metal/texture.hpp"
+#include "adreno/a6xx.hpp"
+#include "core/command.hpp"
+#include "adreno/tile_packets.hpp"
+#include "adreno/fake_gpu.hpp"
+#include "core/render.hpp"
+#include "adreno/render_pass.hpp"
+#include "core/texture.hpp"
 #include "fixtures/end_only.hpp"
 #include "fixtures/tri_attr_vs_air.hpp"
 #include "fixtures/tri_cflat_fs_air.hpp"
 #include "fixtures/tri_tex_fs_air.hpp"
 #include "fixtures/tri_null_fs_air.hpp"
 #include "fixtures/tri_mrt_fs_air.hpp"
+#include "fixtures/tri_fb_cross_fs_air.hpp"
 #include "fixtures/tri_fb_fs_air.hpp"
+#include "fixtures/tri_fb_own_fs_air.hpp"
 #include "fixtures/tri_mrt1_fs_air.hpp"
 #include "fixtures/tri_upos_vs_air.hpp"
 #include "fixtures/tri_dpos_vs_air.hpp"
@@ -36,10 +43,13 @@
 #include "fixtures/tri_arr_vs_air.hpp"
 #include "fixtures/tri_flat_fs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
-#include "test.hpp"
+#include <chrono>
 
-using namespace hakios::metal;
-namespace kernels = hakios::metal::kernels;
+#include "test.hpp"
+#include "core/command_render.hpp"
+
+using namespace gpu::engine;
+namespace kernels = gpu::engine::kernels;
 
 namespace {
 struct Rig {
@@ -52,7 +62,7 @@ struct Rig {
     }
     FakeGpu* fake;
     std::unique_ptr<Gpu> gpu;
-    std::unique_ptr<CommandQueue> queue;
+    std::shared_ptr<CommandQueue> queue;
 };
 
 std::shared_ptr<Texture> target(Rig& r, uint32_t w = 64, uint32_t h = 64, uint32_t usage = kTextureUsageRenderTarget | kTextureUsageRead,
@@ -143,9 +153,11 @@ struct Raw {
         CHECK(4 * words.size() <= bo->size());
         memcpy(bo->cpu(), words.data(), 4 * words.size());
         uint32_t fence = 0;
+        rig.fake->takeUnnamedBuffers(true);   // (its words are what is looked at, not what is kept for them)
         int e = rig.gpu->submit(0, *bo, 0, uint32_t(words.size()), {}, &fence);
-        if (e != 0) return e;
-        return rig.gpu->wait(0, fence, 1000000000);
+        if (e == 0) e = rig.gpu->wait(0, fence, 1000000000);
+        rig.fake->takeUnnamedBuffers(false);
+        return e;
     }
     Rig& rig;
     std::unique_ptr<Bo> bo;
@@ -153,8 +165,9 @@ struct Raw {
 
 // the draw's own words, as render::encode writes them over buffers of this rig, for a test to read or mutate
 struct Encoded {
+    // (GMEM: the draw as a tile's, encodeInPass with that plan, the pass's own words left out)
     Encoded(Rig& r, const Program& p, const RenderPass& pass, const Draw& d, const render::Options& o = render::Options{}, const Bindings& vsb = Bindings{},
-            const Bindings& fsb = Bindings{}) {
+            const Bindings& fsb = Bindings{}, const render::GmemPlan* gmem = nullptr) {
         std::string why;
         vsProgram = newBuffer(*r.gpu, 4ull * p.vs.k.numWords, &why);
         fsProgram = newBuffer(*r.gpu, 4ull * p.fs.k.numWords, &why);
@@ -163,8 +176,10 @@ struct Encoded {
         memcpy(vsProgram->contents(), p.vs.k.words, 4ull * p.vs.k.numWords);
         memcpy(fsProgram->contents(), p.fs.k.words, 4ull * p.fs.k.numWords);
         memset(table->contents(), 0xee, render::kTableBytes);   // the encoder must zero what the GPU reads of it
-        ok = render::encode(stream, p, pass, d, vsb, fsb, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
-                            static_cast<uint8_t*>(table->contents()), &why, o);
+        ok = gmem != nullptr ? render::encodeInPass(stream, p, pass, d, vsb, fsb, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
+                                                    static_cast<uint8_t*>(table->contents()), &why, o, gmem, false)
+                             : render::encode(stream, p, pass, d, vsb, fsb, vsProgram->gpuAddress(), fsProgram->gpuAddress(), table->gpuAddress(),
+                                              static_cast<uint8_t*>(table->contents()), &why, o);
         error = why;
     }
     // the index of the first type-7 header of OPCODE, or -1
@@ -317,9 +332,15 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         p.fs.k.numSamp = 32;
         refused(r, p, pass, d, "hand_fs: numSamp 32 does not fit SP_xS_CONFIG.NSAMP's 5 bits (31 at most)");
         p = handProgram();
-        p.vs.k.numSsbos = 1;   // a device buffer: the 3D IBO table, refused here for want of the buffer
-        p.vs.k.numIbos = 1;
-        refused(r, p, pass, d, "hand_vs: no buffer bound at index 0 (a device buffer it addresses)");
+        p.vs.k.numSsbos = 1;   // a device buffer left unbound: the 3D IBO table's null descriptor there, drawn (as a
+        p.vs.k.numIbos = 1;    // read the draw never makes is left unbound on an Apple GPU: VFX's prev_next)
+        {
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            if (!e.ok) std::printf("       %s\n", e.error.c_str());
+            const uint32_t zeros[16] = {};
+            CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, zeros, sizeof zeros) == 0);
+        }
         p.vs.k.numIbos = 2;    // an image beside it
         refused(r, p, pass, d, "hand_vs has 2 IBO slots for 1 device buffer(s): images in a draw are not served");
         p = handProgram();
@@ -498,14 +519,38 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         p.fs.sampleMaskRegid = regid(1, 0);
         refused(r, p, pass, d, "hand_fs writes a sample mask: no multisampling is served");
         p = handProgram();
-        p.fs.sampleIdRegid = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs reads the sample id or the sample mask: no multisampling is served");
+        p.fs.sampleMaskInRegid = regid(1, 0);
+        refused(r, p, pass, d, "hand_fs reads the sample mask: not served");
+        p = handProgram();
+        p.fs.sampleIdRegid = regid(1, 0);   // served: which sample a stage run once a sample runs for
+        {
+            using namespace a6xx;
+            Encoded sid(r, p, pass, d);
+            CHECK(sid.ok);
+            CHECK_EQ(sid.reg(REG_A6XX_HLSQ_CONTROL_2_REG) & A6XX_HLSQ_CONTROL_2_REG_SAMPLEID__MASK,
+                     A6XX_HLSQ_CONTROL_2_REG_SAMPLEID(regid(1, 0)));
+            CHECK(sid.reg(REG_A6XX_RB_RENDER_CONTROL1) & A6XX_RB_RENDER_CONTROL1_SAMPLEID);
+            CHECK(sid.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL) & A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID);
+        }
         p = handProgram();
         p.fs.ijRegid[a6xx::IJ_PERSP_CENTROID] = regid(1, 0);
         refused(r, p, pass, d, "hand_fs reads centroid or per-sample barycentrics: no multisampling is served");
         p = handProgram();
-        p.fs.perSamp = 1;
-        refused(r, p, pass, d, "hand_fs runs per sample: no multisampling is served");
+        p.fs.perSamp = 1;   // served: PER_SAMP_MODE in both sample registers, the fragment coordinate at the sample
+        {
+            using namespace a6xx;
+            Encoded ps(r, p, pass, d);
+            CHECK(ps.ok);
+            CHECK_EQ(ps.reg(REG_A6XX_RB_SAMPLE_CNTL), A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE);
+            CHECK_EQ(ps.reg(REG_A6XX_GRAS_SAMPLE_CNTL), A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE);
+            CHECK_EQ(ps.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL), A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE(FRAGCOORD_SAMPLE));
+            CHECK_EQ(ps.reg(REG_A6XX_RB_RENDER_CONTROL1) & A6XX_RB_RENDER_CONTROL1_FRAGCOORDSAMPLEMODE__MASK,
+                     A6XX_RB_RENDER_CONTROL1_FRAGCOORDSAMPLEMODE(FRAGCOORD_SAMPLE));
+            Encoded once(r, handProgram(), pass, d);   // and none of it for a stage run once a pixel
+            CHECK_EQ(once.reg(REG_A6XX_RB_SAMPLE_CNTL), 0u);
+            CHECK_EQ(once.reg(REG_A6XX_GRAS_SAMPLE_CNTL), 0u);
+            CHECK_EQ(once.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL), 0u);
+        }
         p = handProgram();
         p.fs.fbRead = 1;   // a stage that reads its target with no fetch slot of its own: it gets the barrier, nothing to refuse
         {
@@ -532,7 +577,7 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         refused(r, p, pass, d, "hand_fs reads the primitive id: not served");
         p = handProgram();
         p.fs.numSamplerPrefetch = 1;
-        refused(r, p, pass, d, "hand_fs prefetches a texture and loads none: ir3's tables disagree");
+        refused(r, p, pass, d, "hand_fs's prefetch 0 is not a plain sample (TEX_PREFETCH_SAM): no other prefetch is written here");
         // a varying the vertex stage does not write: render::link's sentence
         p = handProgram();
         p.fs.inputs[1] = StageInput{kSlotVar0, uint8_t(regid(0, 2)), 0xf, 0, 0, 1, 0, 0};
@@ -554,12 +599,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         ints.color0 = uint32.get();
         refused(r, p, ints, d, "hand_fs returns floats into R32Uint, which holds integers");
         Program ip = handProgram();
-        ip.fs.outputs[0].pad = kElemUint;
+        ip.fs.outputs[0].element = kElemUint;
         refused(r, ip, pass, d, "hand_fs returns integers into RGBA8Unorm, which holds floats");
-        RenderPass nan = pass;
-        nan.load = LoadAction::kClear;
-        nan.clearColor[1] = std::nan("");
-        refused(r, p, nan, d, "a clear colour with a non-finite channel (channel 1) into RGBA8Unorm");
         RenderPass odd = pass;
         odd.load = LoadAction(7);
         refused(r, p, odd, d, "load action 7: MTLLoadAction is DontCare (0), Load (1) or Clear (2)");
@@ -1571,8 +1612,15 @@ TEST(the_fake_refuses_a_draw_whose_target_does_not_hold_together) {
     }
     {
         Twin w;
-        w.at(regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, 0)) = rbMrtBufInfo(FMT6_8_8_8_8_UNORM, a6xx_tile_mode(3), WZYX);   // TILE6_3 (a6xx.xml.h:60), which the enum here does not name
-        CHECK(has(w.fault(), "RB_MRT_BUF_INFO[0]: tile mode 3: only linear targets are what this GPU model runs"));
+        // TILE6_3 without its flag buffer turned on: the RB would write tiles a UBWC reader takes for compressed ones
+        w.at(regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, 0)) = rbMrtBufInfo(FMT6_8_8_8_8_UNORM, TILE6_3, WZYX);
+        CHECK(has(w.fault(), "RB_MRT_BUF_INFO[0]: tile mode 3, format 48, swap 0: a linear target without FLAG_MRTS, or an RGBA8 UBWC one"));
+    }
+    {
+        // ...and a linear target with it: the RB would write flags wherever RB_MRT_FLAG_BUFFER[0] points
+        Twin w;
+        w.at(REG_A6XX_RB_RENDER_CNTL) |= A6XX_RB_RENDER_CNTL_FLAG_MRTS(1);
+        CHECK(has(w.fault(), "RB_MRT_BUF_INFO[0]: tile mode 0, format 48, swap 0, FLAG_MRTS set: a linear target without FLAG_MRTS"));
     }
     {
         Twin w;
@@ -1617,7 +1665,7 @@ TEST(the_fake_refuses_a_draw_whose_target_does_not_hold_together) {
         CHECK(has(w.fault(), "RB_MRT_BUF_INFO[0]: COLOR_FORMAT 0 is not one this GPU model knows"));
     }
     // a draw into a 48x20 target whose window scissor says 128 rows: 32768 bytes of rows run past the texture's one
-    // 16 KiB page (8192 bytes of layout, rounded to the phone's page by Gpu::newBo)
+    // 16 KiB page (8192 bytes of layout, rounded to the phone's page by GPU::newBo)
     {
         Rig r;
         auto small = target(r, 48, 20);
@@ -1713,6 +1761,28 @@ TEST(the_fake_refuses_a_draw_whose_fragment_output_path_is_broken) {
         w.at(REG_A6XX_RB_DEPTH_BUFFER_INFO) = A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32);
         CHECK(has(w.fault(), "depth format 4 in RB_DEPTH_BUFFER_INFO and 0 in GRAS_SU_DEPTH_BUFFER_INFO"));
     }
+}
+
+// a viewport wider than 32 bits count, 2^32 pixels: its scissor is the window's, as any that reaches past it
+TEST(a_viewport_past_every_integer_is_the_window) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Draw d = wholeDraw();
+    d.viewport = Viewport{0, 0, 4294967296.0, 1e12, 0, 1};
+    Encoded e(r, flatProgram(), pass, d);
+    CHECK(e.ok);
+    if (!e.ok) return;
+    CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0)), 0u);
+    CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0) + 1), scissorXY(t->width() - 1, t->height() - 1));
+    uint32_t area[4] = {9, 9, 9, 9};
+    CHECK(render::drawArea(pass, d, area));
+    CHECK_EQ(area[0], 0u);
+    CHECK_EQ(area[1], 0u);
+    CHECK_EQ(area[2], t->width() - 1);
+    CHECK_EQ(area[3], t->height() - 1);
 }
 
 TEST(the_fake_refuses_a_draw_whose_viewport_scissors_or_fetch_are_off) {
@@ -1904,11 +1974,22 @@ TEST(the_fake_refuses_a_draw_with_msaa_without_the_ccu_cntl_or_without_its_flush
 TEST(the_fake_refuses_the_packets_a_draw_stream_may_not_carry) {
     using namespace a6xx;
     {
+        // a group of 4 dwords at an address that holds no packets (the draw's table): run at the draw, refused there
         Twin w;
         size_t ds = w.e.find(CP_SET_DRAW_STATE);
-        w.words[ds + 1] = setDrawState0(4, 0, 1);   // a group of 4 dwords at an address: applied at the draw over the direct writes
+        w.words[ds + 1] = setDrawState0(4, CP_SET_DRAW_STATE__0_SYSMEM | CP_SET_DRAW_STATE__0_GMEM, 1);
         w.words[ds + 2] = uint32_t(w.e.table->gpuAddress());
-        CHECK(has(w.fault(), "draw-state groups are not what this GPU model runs: registers are written directly (only CP_SET_DRAW_STATE's 3-word disable-all form is taken)"));
+        w.words[ds + 3] = uint32_t(w.e.table->gpuAddress() >> 32);
+        CHECK(has(w.fault(), "a draw-state group with more than register writes and loads in it"));
+    }
+    {
+        // ...and one whose words lie outside every buffer: refused as it is set
+        Twin w;
+        size_t ds = w.e.find(CP_SET_DRAW_STATE);
+        w.words[ds + 1] = setDrawState0(4, CP_SET_DRAW_STATE__0_SYSMEM, 1);
+        w.words[ds + 2] = 0x1000;
+        w.words[ds + 3] = 0;
+        CHECK(has(w.fault(), "outside every buffer"));
     }
     {
         Twin w;
@@ -2066,11 +2147,22 @@ TEST(a_draw_refuses_a_constant_range_it_cannot_serve_by_name) {
     Bindings odd;
     odd.buffers = {Binding{colour.get(), 2}};
     refusedWith(p, odd, "tri_cflat_fs_air: buffer 0: offset 2 is not a multiple of 4 inside it");
-    // the padded 64-byte range running off the object's pages: a buffer as long as its pages, bound 16 bytes before the end
+    // the padded 64-byte range running off the object's pages: a buffer as long as its pages, bound 16 bytes before the end.
+    // Not a refusal: the CP is not let read past the pages, and the encoder loads the range itself, the 16 bound bytes and
+    // zeros for the padding (iOS 27's window server binds 48 bytes at a page's end for a range of 64)
     auto page = newBuffer(*r.gpu, colour->bo().size(), &why);
+    const uint32_t mark[4] = {0x3f800000u, 0x3e800000u, 0x3f000000u, 0x3f400000u};
+    memcpy(static_cast<uint8_t*>(page->contents()) + page->bo().size() - 16, mark, sizeof(mark));
     Bindings tail;
     tail.buffers = {Binding{page.get(), page->bo().size() - 16}};
-    refusedWith(p, tail, "tri_cflat_fs_air reads 64 bytes at 0 of constant buffer 0; 16 are bound and 16 mapped behind the offset");
+    {
+        Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, tail);
+        CHECK(e.ok);
+        std::vector<uint32_t> loaded(mark, mark + 4);
+        loaded.resize(16, 0u);
+        const auto& w = e.stream.words();
+        CHECK(std::search(w.begin(), w.end(), loaded.begin(), loaded.end()) != w.end());
+    }
     // a range past the stage's constlen (the twin of the constlen the fixture carries)
     Program short_ = p;
     short_.fs.k.constlen = 0;
@@ -2140,7 +2232,7 @@ TEST(a_stage_that_wants_private_memory_gets_the_queues) {
         small.privateMemory = PrivateMemory{0x100000, 32, 4096, false};
         Encoded f(r, p, pass, wholeDraw(3), render::Options{}, Bindings{}, small);
         CHECK(!f.ok);
-        expectRefusal(f.error, "hand_fs wants 64 bytes a fiber: the private memory bound has 32 at 1048576");
+        expectRefusal(f.error, "hand_fs wants 64 bytes of private memory a fiber: the private memory bound has 32 at 1048576");
     }
     PrivateMemory pm;
     std::string why;
@@ -2273,6 +2365,33 @@ TEST(a_draw_fetches_two_attributes_through_the_vertex_descriptor) {
     CHECK(has(faultOf(r, fmt), "vertex attribute 0: VFD_DECODE_INSTR.FORMAT is not a vertex format this model knows"));
 }
 
+// A colour that is one for all the vertices: Metal's constant step, a stride of 0 whatever the layout says, twelve bytes
+// enough for any number of vertices
+TEST(an_attribute_that_steps_constantly_is_one_for_every_vertex) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    std::string why;
+    auto vb = newBuffer(*r.gpu, 6 * 12, &why), one = newBuffer(*r.gpu, 4, &why);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}, Binding{one.get(), 0}};
+    Program p = attrProgram();
+    p.vertexDescriptor.attributes[1].bufferIndex = 1;
+    p.vertexDescriptor.attributes[1].offset = 0;
+    p.vertexDescriptor.layouts[1] = VertexLayout{16, VertexStep::kConstant, 0};
+    Encoded e(r, p, pass, wholeDraw(6), render::Options{}, vsb, Bindings{});
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    if (!e.ok) return;
+    CHECK_EQ(e.reg(regVfdFetchStride(0)), 12u);
+    CHECK_EQ(e.reg(regVfdFetchStride(1)), 0u);
+    auto cb = drawOnce(r, p, pass, wholeDraw(6), render::Options{}, vsb, Bindings{});
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // The colour attribute in each family of formats: the decode word's FORMAT, SWAP and FLOAT bit as MTLVertexDescriptor.h
 // and fd6_format_table.c name them, written out here rather than read from render.cpp's table. A format whose element
 // does not fit is refused by the driver's own size: an 8-byte element at offset 8 of a 12-byte vertex runs the sixth
@@ -2299,6 +2418,9 @@ TEST(each_vertex_format_family_decodes_as_metal_names_it) {
         {12, FMT6_8_8_8_8_SNORM, WZYX, true, true},        // Char4Normalized
         {3, FMT6_8_8_8_8_UINT, WZYX, false, true},         // UChar4
         {42, FMT6_8_8_8_8_UNORM, WXYZ, true, true},        // UChar4Normalized_BGRA: R and B swapped on the way in
+        {40, FMT6_10_10_10_2_SNORM, WZYX, true, true},     // Int1010102Normalized
+        {41, FMT6_10_10_10_2_UNORM, WZYX, true, true},     // UInt1010102Normalized
+        {54, FMT6_11_11_10_FLOAT, WZYX, true, true},       // FloatRG11B10
         {19, FMT6_16_16_UNORM, WZYX, true, true},          // UShort2Normalized (sokol-debugtext's texture coordinate)
         {22, FMT6_16_16_SNORM, WZYX, true, true},          // Short2Normalized
         {16, FMT6_16_16_SINT, WZYX, false, true},          // Short2
@@ -2344,11 +2466,16 @@ TEST(a_draw_refuses_a_vertex_fetch_it_cannot_serve_by_name) {
     p.vertexDescriptor.attributes[1] = VertexAttribute{};
     refusedWith(p, vsb, 6, "tri_attr_vs_air reads [[attribute(1)]], which the vertex descriptor does not describe");
     p = attrProgram();
-    p.vertexDescriptor.attributes[1].format = VertexFormat(41);   // UInt1010102Normalized
-    refusedWith(p, vsb, 6, "tri_attr_vs_air: [[attribute(1)]] is MTLVertexFormat 41: the 1010102, RG11B10 and RGB9E5 formats are not served");
+    p.vertexDescriptor.attributes[1].format = VertexFormat(55);   // FloatRGB9E5
+    refusedWith(p, vsb, 6, "tri_attr_vs_air: [[attribute(1)]] is MTLVertexFormat 55: the vertex fetch reads no such format");
+    p = attrProgram();
+    p.vertexDescriptor.layouts[0].step = VertexStep(3);   // PerPatch
+    refusedWith(p, vsb, 6, "tri_attr_vs_air: buffer 0 steps by function 3: constant (0), per vertex (1) and per instance (2) are served");
     p = attrProgram();
     p.vertexDescriptor.layouts[0].step = VertexStep::kConstant;
-    refusedWith(p, vsb, 6, "tri_attr_vs_air: buffer 0 steps constantly: per-vertex and per-instance fetch are served");
+    Bindings tail;
+    tail.buffers = {Binding{vb.get(), 64}};
+    refusedWith(p, tail, 6, "tri_attr_vs_air: [[attribute(1)]], the same for every vertex, ends at byte 12 of buffer 0; 8 are bound");
     p = attrProgram();
     p.vertexDescriptor.layouts[0].step = VertexStep::kPerInstance;
     p.vertexDescriptor.layouts[0].stepRate = 0;
@@ -2522,11 +2649,25 @@ TEST(a_clear_packs_the_colour_as_each_format_holds_it) {
         {PixelFormat::kRGBA8UnormSrgb, {0.5, 0.5, 0.5, 0.5}, 4, {188, 188, 188, 128}},
         {PixelFormat::kBGRA8UnormSrgb, {1.0, 0.0, 0.002, 1.0}, 4, {7, 0, 255, 255}},   // 0.002 * 12.92 * 255 = 6.6 -> 7, then swapped
         {PixelFormat::kR8Unorm, {1.0, 0.5, 0.5, 0.5}, 1, {255}},
+        {PixelFormat::kR8UnormSrgb, {0.5, 0.0, 0.0, 1.0}, 1, {188}},
+        {PixelFormat::kRG8UnormSrgb, {0.002, 0.5, 0.0, 1.0}, 2, {7, 188}},
         {PixelFormat::kRG8Unorm, {0.0, 1.0, 0.5, 0.5}, 2, {0, 255}},
         {PixelFormat::kRGBA16Float, {0.25, -2.0, 65504.0, 1e-7}, 8, {0x00, 0x34, 0x00, 0xc0, 0xff, 0x7b, 0x02, 0x00}},
         {PixelFormat::kR32Float, {1.5, 9.0, 9.0, 9.0}, 4, {0x00, 0x00, 0xc0, 0x3f}},
         {PixelFormat::kRGBA32Float, {1.5, -0.0, 0.0, 1.0}, 16, {0, 0, 0xc0, 0x3f, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x3f}},
         {PixelFormat::kR32Uint, {7.0, 0.0, 0.0, 0.0}, 4, {7, 0, 0, 0}},
+        {PixelFormat::kR8Snorm, {-1.0, 0.5, 0.5, 0.5}, 1, {0x81}},
+        {PixelFormat::kRGBA8Snorm, {-2.0, 0.5, 0.0, 1.0}, 4, {0x81, 64, 0, 127}},   // 63.5 to even
+        {PixelFormat::kR16Unorm, {0.5, 0.0, 0.0, 0.0}, 2, {0x00, 0x80}},
+        {PixelFormat::kRGBA16Unorm, {0.0, 1.0, 2.0, -1.0}, 8, {0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0}},
+        {PixelFormat::kRG16Snorm, {-1.0, 1.0, 0.0, 0.0}, 4, {0x01, 0x80, 0xff, 0x7f}},
+        {PixelFormat::kR8Uint, {200.0, 0.0, 0.0, 0.0}, 1, {200}},
+        {PixelFormat::kRGBA8Uint, {1.0, 2.0, 255.0, 0.0}, 4, {1, 2, 255, 0}},
+        {PixelFormat::kRG8Sint, {-128.0, 127.0, 0.0, 0.0}, 2, {0x80, 0x7f}},
+        {PixelFormat::kR16Uint, {65535.0, 0.0, 0.0, 0.0}, 2, {0xff, 0xff}},
+        {PixelFormat::kRGBA16Sint, {-1.0, 2.0, -32768.0, 0.0}, 8, {0xff, 0xff, 2, 0, 0, 0x80, 0, 0}},
+        {PixelFormat::kRG32Uint, {1.0, 4294967295.0, 0.0, 0.0}, 8, {1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}},
+        {PixelFormat::kR32Sint, {-2.0, 0.0, 0.0, 0.0}, 4, {0xfe, 0xff, 0xff, 0xff}},
         {PixelFormat::kRGBA32Uint, {1.0, 2.0, 4294967295.0, 0.0}, 16, {1, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0}},
     };
     for (const Case& c : cases) {
@@ -2595,27 +2736,33 @@ TEST(a_clear_without_a_draw_is_a_pass_of_its_own) {
     CHECK_EQ(r.fake->stats().submits, 1u);
 }
 
-TEST(a_clear_refuses_a_colour_it_cannot_pack) {
+// any four doubles are a clear colour to Metal: what is packed is what an M1 left of the same ones (compare.mm's clears)
+TEST(a_clear_packs_any_colour_as_an_apple_gpu_does) {
     Rig r;
-    auto t = target(r);
-    auto u = target(r, 64, 64, kTextureUsageRenderTarget, PixelFormat::kR32Uint);
     struct Case {
-        const Texture* t;
+        PixelFormat f;
         double c[4];
-        const char* want;
+        uint32_t want[4];
     };
+    const double nan = std::nan("");
     const Case cases[] = {
-        {t.get(), {0, 0, 0, INFINITY}, "a clear colour with a non-finite channel (channel 3) into RGBA8Unorm"},
-        {u.get(), {2.5, 0, 0, 0}, "a clear colour of 2.500000 in channel 0 of R32Uint: an integer target takes whole numbers 0 to 4294967295"},
-        {u.get(), {-1, 0, 0, 0}, "a clear colour of -1.000000 in channel 0 of R32Uint: an integer target takes whole numbers 0 to 4294967295"},
-        {u.get(), {4294967296.0, 0, 0, 0}, "a clear colour of 4294967296.000000 in channel 0 of R32Uint: an integer target takes whole numbers 0 to 4294967295"},
+        {PixelFormat::kRGBA8Unorm, {nan, INFINITY, -INFINITY, 1e300}, {0, 255, 0, 255}},
+        {PixelFormat::kRGBA8Snorm, {nan, INFINITY, -INFINITY, -2}, {0, 127, uint32_t(-127), uint32_t(-127)}},
+        {PixelFormat::kR32Uint, {2.5, 0, 0, 0}, {2, 0, 0, 0}},
+        {PixelFormat::kR32Uint, {4294967296.0, 0, 0, 0}, {~0u, 0, 0, 0}},
+        {PixelFormat::kR32Uint, {nan, 0, 0, 0}, {0, 0, 0, 0}},
+        {PixelFormat::kRGBA8Uint, {300, -1, 2.999, 255}, {255, 0, 2, 255}},
+        {PixelFormat::kRGBA8Sint, {-0.5, 128, -1.5, -300}, {0, 127, ~0u, uint32_t(-128)}},
+        {PixelFormat::kRGBA16Float, {70000, -INFINITY, 0.5, nan}, {0x7c00, 0xfc00, 0x3800, 0x7e00}},
     };
     for (const Case& c : cases) {
-        auto cb = r.queue->commandBuffer();
-        CHECK(!cb->clear(clearPass(c.t, c.c[0], c.c[1], c.c[2], c.c[3])));
-        expectRefusal(cb->error(), c.want);
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget, c.f);
+        const RenderPass pass = clearPass(t.get(), c.c[0], c.c[1], c.c[2], c.c[3]);
+        render::ClearWords words[kMaxColorOutputs];
+        std::string why;
+        CHECK(render::clearsOf(pass, words, &why));
+        for (int i = 0; i < 4; i++) CHECK_EQ(words[0].value[i], c.want[i]);
     }
-    CHECK_EQ(r.fake->stats().submits, 0u);
 }
 
 namespace {
@@ -2863,6 +3010,55 @@ TEST(a_draw_in_an_open_pass_leaves_out_registers_already_holding_their_values) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// A command buffer's passes take turns at one record (CommandBuffer::takePass): the pass closed last is kept with its
+// streams' memory for the next, so it must start as a new one would -- above all its register shadow empty, or the next
+// pass's head would leave out registers as "already holding" what the pass before wrote, with another target. So what
+// deduplication saves in a's pass is the same whether a comes first in its buffer (a new record) or after b's pass (b's
+// record, recycled), measured as the words with dedupRegs on against off. And the stream's memory goes back to the queue
+// at submit: the next command buffer starts empty with room for what the last one wrote.
+TEST(a_pass_on_a_recycled_record_starts_as_a_new_one) {
+    Rig r;
+    auto t = target(r), u = target(r);
+    RenderPass a, b;
+    a.color0 = t.get();
+    b.color0 = u.get();
+    size_t fresh[2] = {}, after[2] = {}, last = 0;
+    for (int dedup = 0; dedup < 2; dedup++) {
+        render::Options o;
+        o.dedupRegs = dedup != 0;
+        o.gmem = false;
+        {
+            auto cb = r.queue->commandBuffer();
+            const size_t at0 = cb->streamWords();
+            CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o));
+            fresh[dedup] = cb->streamWords() - at0;
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+        }
+        {
+            auto cb = r.queue->commandBuffer();
+            CHECK_EQ(cb->streamWords(), 0u);
+            CHECK(cb->draw(flatProgram(), b, wholeDraw(), Bindings{}, Bindings{}, o));
+            const size_t at1 = cb->streamWords();
+            CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}, o));   // b's tail, then a's pass
+            after[dedup] = cb->streamWords() - at1;
+            last = cb->streamWords();
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+        }
+    }
+    std::printf("       a's pass alone: %zu words in full, %zu deduplicated; after b's: %zu and %zu (b's tail with it)\n", fresh[0],
+                fresh[1], after[0], after[1]);
+    CHECK(fresh[1] < fresh[0]);   // (deduplication saves something within a pass, or the comparison says nothing)
+    CHECK_EQ(after[0] - after[1], fresh[0] - fresh[1]);
+    auto next = r.queue->commandBuffer();
+    CHECK_EQ(next->streamWords(), 0u);
+    CHECK(next->streamCapacity() >= last);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 TEST(the_words_of_a_draw_counted) {
     Rig r;
     auto t = target(r);
@@ -2883,6 +3079,20 @@ TEST(the_words_of_a_draw_counted) {
     std::printf("       a draw with its pass start and end: %u words, %u of them register writes", total, regs);
     for (const auto& [k, v] : words) std::printf("; %s %u", k.c_str(), v);
     std::printf("\n");
+}
+
+TEST(a_draw_that_rasterizes_nothing_says_so) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = flatProgram();
+    CHECK_EQ(Encoded(r, p, pass, wholeDraw()).reg(REG_A6XX_PC_RASTER_CNTL), 0u);
+    p.rasterizes = false;
+    Encoded e(r, p, pass, wholeDraw());
+    CHECK_EQ(e.reg(REG_A6XX_PC_RASTER_CNTL), 4u);
+    CHECK_EQ(e.reg(REG_A6XX_VPC_UNKNOWN_9107), 1u);
 }
 
 TEST(a_draw_refuses_a_blend_it_cannot_serve) {
@@ -2910,7 +3120,7 @@ TEST(a_draw_refuses_a_blend_it_cannot_serve) {
     RenderPass ints;
     ints.color0 = u.get();
     Program ip = handProgram();
-    ip.fs.outputs[0].pad = kElemUint;
+    ip.fs.outputs[0].element = kElemUint;
     ip.blend = ColorBlend{true, 0, 0, 1, 1, 1, 1, 0xf};
     refused(r, ip, ints, wholeDraw(), "blending into R32Uint: an integer format has no blend (Metal refuses the pipeline too)");
     // ...while the same program with the blend off draws there
@@ -2931,6 +3141,363 @@ Sampler nearestClamp() {
     return s;
 }
 }  // namespace
+
+// (a measurement, not a rule: what a draw costs this machine's processor, the encoding the window server pays for every
+// draw on the phone -- some 30 us there on a big core (metal_fps=1's "draw calls by processor"); GPU_BENCH=N
+// runs N rounds. Three shapes: one program over and over; a textured one; and two programs taking turns, so that every
+// draw carries its program's whole state, as CoreAnimation's draws mostly do)
+// A pass in tiles keeps each draw's state in draw-state groups (CommandBuffer::appendGrouped), which the command processor
+// runs only for a draw it does not skip -- a tile its visibility stream says the draw misses. So a group must hold all of
+// its registers, not what changed since the draw before: the draw before may not have been drawn. The fake leaves out
+// draws of each tile as the hardware would (setSkipInTiles) and hashes what every draw it draws finds -- every register,
+// both stages' loads. Each drawn draw must find what the same draw finds in the same tile when the state is inline in the
+// draws' words (kGmemInlineState) and nothing is skipped: two programs taking turns, one textured, viewports that differ,
+// and draws joined to the one before with the same static state, which write fewer registers.
+TEST(draws_in_tiles_left_out_leave_the_next_one_drawn_its_whole_state) {
+    using namespace a6xx;
+    std::vector<FakeGpu::DrawSeen> seen[2];
+    uint32_t groupsSet[2] = {}, skipped[2] = {};
+    uint64_t staticGroupsSet = 0, staticOverlaps = 0;
+    for (int mode = 0; mode < 2; mode++) {   // 0: inline, nothing skipped; 1: grouped, draws 1, 2 and 4 of each tile skipped
+        Rig r;
+        auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto tex = target(r, 64, 64, kTextureUsageRead);
+        Sampler smp = nearestClamp();
+        RenderPass a;
+        a.color0 = t.get();
+        Bindings fsb;
+        fsb.textures = {tex.get()};
+        fsb.samplers = {&smp};
+        render::Options o;
+        o.gmemBinning = true;
+        r.fake->setVscVisible(~0u);
+        if (mode == 1) r.fake->setSkipInTiles(0x16u);
+        auto cb = r.queue->commandBuffer();
+        if (mode == 0) cb->setGmemOff(CommandBuffer::kGmemInlineState);
+        const Program fp = flatProgram(), tp = texProgram();
+        for (int i = 0; i < 9; i++) {
+            const bool textured = (i % 3) == 1;
+            Draw d = wholeDraw(6, 1125, 2436);
+            if (i == 4) d.viewport = Viewport{0, 0, 500, 300, 0, 1};
+            CHECK(cb->draw(textured ? tp : fp, a, d, Bindings{}, textured ? fsb : Bindings{}, o));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto st = r.fake->stats();
+        CHECK_EQ(st.faults, 0u);
+        if (st.faults) std::printf("       %s\n", st.lastFault.c_str());
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        seen[mode] = r.fake->drawsSeen();
+        groupsSet[mode] = st.groupsSet;
+        skipped[mode] = st.skippedDraws;
+        if (mode == 1) {
+            staticGroupsSet = drawstats::builtBy[7].exchange(0);
+            staticOverlaps = drawstats::staticOverlap.exchange(0);
+        } else {
+            drawstats::builtBy[7].exchange(0);
+            drawstats::staticOverlap.exchange(0);
+        }
+    }
+    CHECK_EQ(groupsSet[0], 0u);
+    CHECK(groupsSet[1] > 0);
+    // (the grouped run's static state in groups of its own -- set at least once for each program -- and never a register of
+    // them among the draws' other words)
+    CHECK(staticGroupsSet >= 2);
+    CHECK_EQ(staticOverlaps, uint64_t(0));
+    CHECK_EQ(skipped[0], 0u);
+    CHECK(skipped[1] > 0);
+    CHECK(!seen[0].empty() && !seen[1].empty());
+    CHECK_EQ(seen[0].size(), seen[1].size() + skipped[1]);
+    size_t matched = 0, differ = 0;
+    for (const FakeGpu::DrawSeen& b : seen[1]) {
+        for (const FakeGpu::DrawSeen& x : seen[0]) {
+            if (x.tile != b.tile || x.draw != b.draw) continue;
+            matched++;
+            if (x.state != b.state) {
+                if (differ++ == 0) {
+                    // (the first that differs, said register by register)
+                    std::printf("       tile %u draw %u differs:", b.tile, b.draw);
+                    for (const auto& [reg, v] : x.regs) {
+                        if ((reg >= 0x0c00 && reg < 0x0d00) || reg == 0xa81c || reg == 0xa81d || reg == 0xa983 || reg == 0xa984) continue;
+                        auto it = b.regs.find(reg);
+                        if (it == b.regs.end()) std::printf(" %#x=%#x(not set)", reg, v);
+                        else if (it->second != v) std::printf(" %#x=%#x(%#x)", reg, v, it->second);
+                    }
+                    for (const auto& [reg, v] : b.regs) {
+                        if (x.regs.find(reg) == x.regs.end()) std::printf(" %#x(only grouped)=%#x", reg, v);
+                    }
+                    std::printf("\n");
+                }
+            }
+        }
+    }
+    CHECK_EQ(matched, seen[1].size());
+    CHECK_EQ(differ, size_t(0));
+}
+
+// The same, as CoreAnimation draws: several programs and blendings taking turns at random -- each its own static group
+// (CommandBuffer::OpenPass::statics), set again and again by its address -- and draws left out at random, many seeds of
+// it; against the same words with nothing left out, so that every address is the same in both. An untextured draw's
+// texture registers are whatever the last textured draw run in the tile left: not compared.
+TEST(draws_of_many_static_states_left_out_at_random_leave_each_drawn_one_its_whole_state) {
+    using namespace a6xx;
+    const Program fp = flatProgram(), tp = texProgram();
+    Program fpb = fp, tpb = tp;
+    fpb.blend.enabled = tpb.blend.enabled = true;
+    fpb.blend.srcRgb = tpb.blend.srcRgb = 1;
+    fpb.blend.dstRgb = tpb.blend.dstRgb = 7;   // (OneMinusSourceAlpha)
+    fpb.blend.srcAlpha = tpb.blend.srcAlpha = 1;
+    fpb.blend.dstAlpha = tpb.blend.dstAlpha = 7;
+    const Program* programs[4] = {&fp, &tp, &fpb, &tpb};
+    size_t failing = 0;
+    for (uint32_t seed = 1; seed <= 40 && failing == 0; seed++) {
+        std::vector<FakeGpu::DrawSeen> seen[2];
+        uint32_t skipped = 0;
+        uint32_t mask = 0;
+        bool texturedDraw[40] = {};
+        for (int mode = 0; mode < 2; mode++) {
+            uint32_t rng = seed * 2654435761u;
+            auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+            mask = next() | 1u;
+            Rig r;
+            auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            auto tex = target(r, 64, 64, kTextureUsageRead);
+            Sampler smp = nearestClamp();
+            RenderPass a;
+            a.color0 = t.get();
+            Bindings fsb;
+            fsb.textures = {tex.get()};
+            fsb.samplers = {&smp};
+            render::Options o;
+            o.gmemBinning = true;
+            r.fake->setVscVisible(~0u);
+            if (mode == 1) r.fake->setSkipInTiles(mask);
+            // (both grouped, the same words: only what the tiles leave out differs, so every address is the same in both)
+            auto cb = r.queue->commandBuffer();
+            for (int i = 0; i < 40; i++) {
+                const Program& pr = *programs[next() % 4];
+                const bool textured = &pr == &tp || &pr == &tpb;
+                texturedDraw[i] = textured;
+                Draw d = wholeDraw(6, 828, 1792);
+                if (next() % 5 == 0) d.viewport = Viewport{0, double(next() % 900), 828, 400, 0, 1};
+                CHECK(cb->draw(pr, a, d, Bindings{}, textured ? fsb : Bindings{}, o));
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            const auto st = r.fake->stats();
+            CHECK_EQ(st.faults, 0u);
+            if (st.faults) std::printf("       %s\n", st.lastFault.c_str());
+            seen[mode] = r.fake->drawsSeen();
+            if (mode == 1) skipped = st.skippedDraws;
+        }
+        CHECK_EQ(seen[0].size(), seen[1].size() + skipped);
+        auto ignored = [&](uint32_t reg, uint32_t draw) {
+            return (reg >= 0x0c00 && reg < 0x0d00) || reg == 0xa81c || reg == 0xa81d || reg == 0xa983 || reg == 0xa984 ||
+                   (draw < 40 && !texturedDraw[draw] && reg >= REG_A6XX_SP_FS_TEX_SAMP && reg < REG_A6XX_SP_FS_TEX_CONST + 2);
+        };
+        auto same = [&](const FakeGpu::DrawSeen& x, const FakeGpu::DrawSeen& b) {
+            if (x.state == b.state) return true;
+            for (const auto& [reg, v] : x.regs) {
+                if (ignored(reg, x.draw)) continue;
+                auto it = b.regs.find(reg);
+                if (it == b.regs.end() || it->second != v) return false;
+            }
+            for (const auto& [reg, v] : b.regs) {
+                if (!ignored(reg, b.draw) && x.regs.find(reg) == x.regs.end()) return false;
+            }
+            return true;
+        };
+        for (const FakeGpu::DrawSeen& b : seen[1]) {
+            for (const FakeGpu::DrawSeen& x : seen[0]) {
+                if (x.tile != b.tile || x.draw != b.draw || same(x, b)) continue;
+                if (failing++ == 0) {
+                    std::printf("       seed %u mask %#x: tile %u draw %u differs:", seed, mask, b.tile, b.draw);
+                    for (const auto& [reg, v] : x.regs) {
+                        if ((reg >= 0x0c00 && reg < 0x0d00) || reg == 0xa81c || reg == 0xa81d || reg == 0xa983 || reg == 0xa984) continue;
+                        auto it = b.regs.find(reg);
+                        if (it == b.regs.end()) std::printf(" %#x=%#x(not set)", reg, v);
+                        else if (it->second != v) std::printf(" %#x=%#x(%#x)", reg, v, it->second);
+                    }
+                    for (const auto& [reg, v] : b.regs) {
+                        if (x.regs.find(reg) == x.regs.end()) std::printf(" %#x(only grouped)=%#x", reg, v);
+                    }
+                    std::printf("\n");
+                }
+            }
+        }
+    }
+    CHECK_EQ(failing, size_t(0));
+}
+
+// Static groups against none (kGmemNoStatics): the same CoreAnimation-like draws -- programs, blendings and a vertex
+// descriptor's fetch taking turns at random, viewports moved, in a binned pass of many tiles -- leave every drawn draw
+// of every tile the same registers either way, but for those holding addresses (tables, groups, uploads: each mode
+// allocates its own) and an untextured draw's texture registers.
+TEST(static_groups_leave_each_draw_the_registers_it_has_without_them) {
+    using namespace a6xx;
+    const Program fp = flatProgram(), tp = texProgram(), ap = attrProgram();
+    Program fpb = fp, tpb = tp, apb = ap;
+    fpb.blend.enabled = tpb.blend.enabled = apb.blend.enabled = true;
+    fpb.blend.srcRgb = tpb.blend.srcRgb = apb.blend.srcRgb = 1;
+    fpb.blend.dstRgb = tpb.blend.dstRgb = apb.blend.dstRgb = 7;
+    fpb.blend.srcAlpha = tpb.blend.srcAlpha = apb.blend.srcAlpha = 1;
+    fpb.blend.dstAlpha = tpb.blend.dstAlpha = apb.blend.dstAlpha = 7;
+    const Program* programs[6] = {&fp, &tp, &fpb, &tpb, &ap, &apb};
+    size_t failing = 0;
+    std::map<uint32_t, uint32_t> differ;   // register -> draws it differed in
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+        std::vector<FakeGpu::DrawSeen> seen[2];
+        bool texturedDraw[60] = {};
+        for (int mode = 0; mode < 2; mode++) {
+            uint32_t rng = seed * 2654435761u;
+            auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+            Rig r;
+            auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            auto tex = target(r, 64, 64, kTextureUsageRead);
+            Sampler smp = nearestClamp();
+            std::string why;
+            auto vb = newBuffer(*r.gpu, 64 * 12, &why);
+            RenderPass a;
+            a.color0 = t.get();
+            Bindings fsb;
+            fsb.textures = {tex.get()};
+            fsb.samplers = {&smp};
+            Bindings vsb;
+            vsb.buffers = {Binding{vb.get(), 0}};
+            render::Options o;
+            o.gmemBinning = true;
+            r.fake->setVscVisible(~0u);
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemOff(mode == 0 ? 0u : uint32_t(CommandBuffer::kGmemNoStatics));
+            for (int i = 0; i < 60; i++) {
+                const Program& pr = *programs[next() % 6];
+                const bool textured = &pr == &tp || &pr == &tpb;
+                const bool attr = &pr == &ap || &pr == &apb;
+                texturedDraw[i] = textured;
+                Draw d = wholeDraw(6, 828, 1792);
+                if (next() % 5 == 0) d.viewport = Viewport{0, double(next() % 900), 828, 400, 0, 1};
+                CHECK(cb->draw(pr, a, d, attr ? vsb : Bindings{}, textured ? fsb : Bindings{}, o));
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            if (cb->status() != CommandBuffer::kCompleted) std::printf("       mode %d: %s | %s\n", mode, cb->error().c_str(), r.fake->stats().lastFault.c_str());
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            seen[mode] = r.fake->drawsSeen();
+        }
+        CHECK_EQ(seen[0].size(), seen[1].size());
+        for (size_t k = 0; k < seen[0].size() && k < seen[1].size(); k++) {
+            const FakeGpu::DrawSeen &x = seen[0][k], &b = seen[1][k];
+            if (x.tile != b.tile || x.draw != b.draw) { failing++; continue; }
+            auto ignoredTex = [&](uint32_t reg) { return x.draw < 60 && !texturedDraw[x.draw] && reg >= REG_A6XX_SP_FS_TEX_SAMP && reg < REG_A6XX_SP_FS_TEX_CONST + 2; };
+            for (const auto& [reg, v] : x.regs) {
+                if (ignoredTex(reg)) continue;
+                auto it = b.regs.find(reg);
+                if (it == b.regs.end() || it->second != v) differ[reg]++;
+            }
+            for (const auto& [reg, v] : b.regs) {
+                if (!ignoredTex(reg) && x.regs.find(reg) == x.regs.end()) differ[reg | 0x80000000u]++;
+            }
+        }
+    }
+    std::printf("       registers that differed (count of drawn draws; 0x8... only without statics):");
+    for (const auto& [reg, n] : differ) std::printf(" %#x:%u", reg, n);
+    std::printf("\n");
+    CHECK_EQ(failing, size_t(0));
+}
+
+// The device buffers of a draw's stages are its own, not its static state's: draws of one program with a buffer each, the
+// static group made by the first and set again for the rest, each read their own table, and one between them that has
+// none reads no table at all
+TEST(a_draw_of_a_static_group_reads_the_buffers_it_was_given) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program loads{kernels::tri_dpos_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_dpos"};
+    loads.ssboWrites = 0;   // (only read, or the pass would not be drawn in tiles)
+    const Program flat = flatProgram();
+    const float xy[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+    render::Options o;
+    o.gmemBinning = true;
+    r.fake->setVscVisible(~0u);
+    auto cb = r.queue->commandBuffer();
+    std::vector<std::shared_ptr<Buffer>> buffers;
+    for (int i = 0; i < 6; i++) {
+        std::string why;
+        buffers.push_back(newBuffer(*r.gpu, sizeof xy, &why));
+        std::memcpy(buffers.back()->contents(), xy, sizeof xy);
+        Bindings vsb;
+        vsb.buffers = {Binding{buffers.back().get(), 0}};
+        CHECK(cb->draw(i == 3 ? flat : loads, pass, wholeDraw(6, 828, 1792), i == 3 ? Bindings{} : vsb, Bindings{}, o));
+    }
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    std::map<uint32_t, std::set<uint32_t>> tables;   // draw -> where it read its table, over the tiles
+    for (const FakeGpu::DrawSeen& seen : r.fake->drawsSeen()) {
+        CHECK_EQ(seen.regs.at(REG_A6XX_SP_IBO_COUNT), seen.draw == 3 ? 0u : 1u);
+        if (seen.draw != 3) tables[seen.draw].insert(seen.regs.at(REG_A6XX_SP_IBO));
+    }
+    std::set<uint32_t> all;
+    for (const auto& [draw, at] : tables) {
+        CHECK_EQ(at.size(), size_t(1));
+        all.insert(at.begin(), at.end());
+    }
+    CHECK_EQ(tables.size(), size_t(5));
+    CHECK_EQ(all.size(), size_t(5));
+}
+
+// (a profiler preloaded into the test samples only between these: the encoding, not the fake GPU's run of it)
+extern "C" void darwin_bench_mark(int encoding) __attribute__((weak));
+TEST(the_cost_of_a_draw_on_this_machine) {
+    Rig r;
+    auto t = target(r, 828, 1792);
+    auto tex = target(r, 256, 256, kTextureUsageRead);
+    Sampler smp = nearestClamp();
+    RenderPass a;
+    a.color0 = t.get();
+    Bindings fsb;
+    fsb.textures = {tex.get()};
+    fsb.samplers = {&smp};
+    const char* env = getenv("GPU_BENCH");
+    const int rounds = env != nullptr ? atoi(env) : 3;
+    const int draws = 100;
+    const Program fp = flatProgram(), tp = texProgram();
+    // in memory, and in tiles (binned: the draws' state in draw-state groups, CommandBuffer::appendGrouped)
+    // (GPU_BENCH_ONLY=N: that one of the six alone, recorded and not run, for a profiler)
+    const char* only = getenv("GPU_BENCH_ONLY");
+    for (int shape = 0; shape < 6; shape++) {
+        if (only != nullptr && atoi(only) != shape) continue;
+        render::Options o;
+        o.gmem = shape >= 3;
+        o.gmemBinning = shape >= 3;
+        double best = 1e30;
+        for (int round = 0; round < rounds; round++) {
+            auto cb = r.queue->commandBuffer();
+            const auto t0 = std::chrono::steady_clock::now();
+            if (darwin_bench_mark != nullptr) darwin_bench_mark(1);
+            for (int i = 0; i < draws; i++) {
+                const bool textured = shape % 3 == 1 || (shape % 3 == 2 && (i & 1));
+                CHECK(cb->draw(textured ? tp : fp, a, wholeDraw(6, 828, 1792), Bindings{}, textured ? fsb : Bindings{}, o));
+            }
+            if (darwin_bench_mark != nullptr) darwin_bench_mark(0);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / draws;
+            best = std::min(best, us);
+            if (only != nullptr) continue;   // (dropped: what the fake GPU does with it is not to be in the profile)
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+        }
+        std::printf("       %s, %s: %.2f us a draw at best (%d draws a buffer, %d rounds)\n",
+                    (const char*[]){"one program", "a textured one", "two taking turns"}[shape % 3], shape >= 3 ? "in tiles" : "in memory", best,
+                    draws, rounds);
+    }
+}
 
 // A draw whose program and pass are the last draw's leaves their state out (CommandBuffer::draw's staticKey), and one
 // whose program is not takes it all again: in one pass tri_flat, tri_tex, tri_tex end with the GPU holding tri_tex's
@@ -3176,10 +3743,16 @@ TEST(a_draw_refuses_a_texture_the_fs_cannot_sample) {
     wrongClass.textures = {ints.get()};
     wrongClass.samplers = {&smp};
     refusedWith(texProgram(), wrongClass, "texture 0 is R32Uint (uint); tri_tex_fs_air reads it as texture2d<float>");
+    // a texture made without shader-read usage is sampled all the same, as Apple's driver samples it (PosterBoard's
+    // downsample_4_frag_lph samples a target it made as a render target only)
     Bindings unreadable;
     unreadable.textures = {writeOnly.get()};
     unreadable.samplers = {&smp};
-    refusedWith(texProgram(), unreadable, "texture 0 was made without shader-read usage; tri_tex_fs_air samples it");
+    {
+        Encoded e(r, texProgram(), pass, wholeDraw(6), render::Options{}, Bindings{}, unreadable);
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    }
     // the prefetch's own slots: a texture index the FS does not declare, a bindless or unknown command
     Bindings ok;
     ok.textures = {tex.get()};
@@ -3326,6 +3899,7 @@ TEST(a_draw_tests_and_writes_depth_through_its_attachment) {
     pass.color0 = t.get();
     pass.depth = d.get();
     pass.depthLoad = LoadAction::kClear;
+    pass.depthStore = StoreAction::kStore;   // (kept: a depth that outlives its pass is drawn in sysmem, these registers' case)
     pass.clearDepth = 1.0;
     Draw dr = wholeDraw();
     dr.depth = DepthState{1, true};   // Less, write
@@ -3363,6 +3937,25 @@ TEST(a_draw_tests_and_writes_depth_through_its_attachment) {
     CHECK_EQ(off.reg(REG_A6XX_RB_DEPTH_CNTL), 7u << 2);
     CHECK_EQ(off.reg(REG_A6XX_GRAS_SU_DEPTH_CNTL), 0u);
     CHECK_EQ(off.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL), uint32_t(A6XX_LATE_Z));
+    // a stage that may discard writes its depth after it has run, unless it is declared [[early_fragment_tests]]
+    Program kills = flatProgram();
+    kills.fs.hasKill = 1;
+    CHECK_EQ(Encoded(r, kills, pass, dr).reg(REG_A6XX_RB_DEPTH_PLANE_CNTL), uint32_t(A6XX_LATE_Z));
+    kills.fs.earlyTests = 1;
+    Encoded early(r, kills, pass, dr);
+    CHECK_EQ(early.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL), uint32_t(A6XX_EARLY_Z));
+    CHECK_EQ(early.reg(REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL), uint32_t(A6XX_EARLY_Z));
+    // so is one whose alpha is its coverage: SP and RB both told, and the alpha of 1 the RB's alone (turnip's tu6_emit_blend)
+    Program covers = flatProgram();
+    covers.alphaToCoverage = true;
+    Encoded coverage(r, covers, pass, dr);
+    CHECK_EQ(coverage.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL), uint32_t(A6XX_LATE_Z));
+    CHECK_EQ(coverage.reg(REG_A6XX_SP_BLEND_CNTL), 0x500u);
+    CHECK_EQ(coverage.reg(REG_A6XX_RB_BLEND_CNTL), 0xffff0500u);
+    covers.alphaToCoverage = false, covers.alphaToOne = true;
+    Encoded one(r, covers, pass, dr);
+    CHECK_EQ(one.reg(REG_A6XX_SP_BLEND_CNTL), 0x100u);
+    CHECK_EQ(one.reg(REG_A6XX_RB_BLEND_CNTL), 0xffff0900u);
     // a pass that only clears the depth (the colour loads): a pass of its own
     RenderPass depthOnly = pass;
     depthOnly.load = LoadAction::kLoad;
@@ -3410,6 +4003,16 @@ TEST(a_pass_of_depth_alone_draws_depth) {
     if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
     CHECK_EQ(r.fake->stats().lastDraw.depthBase, d->gpuAddress());
     CHECK_EQ(r.fake->stats().faults, 0u);
+    // a shadow of leaves: the colour nobody keeps is still handed over, for its alpha is the coverage
+    Program covers = flatProgram();
+    covers.alphaToCoverage = true;
+    Encoded leaves(r, covers, pass, dr);
+    CHECK_EQ(e.reg(REG_A6XX_SP_FS_RENDER_COMPONENTS), 0u);
+    CHECK_EQ(leaves.reg(REG_A6XX_SP_FS_RENDER_COMPONENTS), 0xfu);
+    CHECK_EQ(leaves.reg(REG_A6XX_SP_FS_OUTPUT_REG), c.reg(REG_A6XX_SP_FS_OUTPUT_REG));
+    CHECK_EQ(leaves.reg(REG_A6XX_RB_MRT_CONTROL), 0u);
+    CHECK(drawOnce(r, covers, pass, dr)->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
     // with no attachment at all there is nothing to draw into
     RenderPass none;
     Encoded n(r, flatProgram(), none, wholeDraw());
@@ -3427,11 +4030,25 @@ TEST(a_draw_refuses_a_depth_setup_it_cannot_serve) {
     pass.color0 = t.get();
     Draw dr = wholeDraw();
     dr.depth = DepthState{1, true};
-    refused(r, flatProgram(), pass, dr, "a depth test (compare 1, write) with no depth attachment");
+    {
+        // with no depth attachment the test is not run, as in Metal: drawn, with the depth test and writes off
+        using namespace a6xx;
+        Encoded e(r, flatProgram(), pass, dr);
+        CHECK(e.ok);
+        CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_CNTL), 0u);
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_CNTL), 0u);
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL), A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(A6XX_EARLY_Z));
+    }
     pass.depth = colour.get();
     refused(r, flatProgram(), pass, dr, "a RGBA8Unorm texture as the depth attachment: Depth32Float (252) is served");
     pass.depth = small.get();
-    refused(r, flatProgram(), pass, dr, "a 32 x 32 depth attachment (level 0) beside a 64 x 64 colour attachment (level 0): a depth attachment smaller than the colour leaves pixels without one");
+    {
+        // (one smaller than the colour is drawn in the corner they share, as an M1 draws it)
+        using namespace a6xx;
+        Encoded e(r, flatProgram(), pass, dr);
+        CHECK(e.ok);
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR), A6XX_GRAS_SC_WINDOW_SCISSOR_BR_X(31) | A6XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(31));
+    }
     pass.depth = d.get();
     Draw bad = dr;
     bad.depth.compare = 8;
@@ -3439,7 +4056,7 @@ TEST(a_draw_refuses_a_depth_setup_it_cannot_serve) {
     RenderPass far = pass;
     far.depthLoad = LoadAction::kClear;
     far.clearDepth = 2.0;
-    refused(r, flatProgram(), far, dr, "a clear depth of 2.000000: Metal's clearDepth is 0 to 1");
+    CHECK(Encoded(r, flatProgram(), far, dr).ok);   // (cleared to 1)
     RenderPass swapped;
     swapped.color0 = d.get();
     refused(r, flatProgram(), swapped, wholeDraw(), "a Depth32Float texture as colour attachment 0: a depth format is the depth attachment's");
@@ -3541,14 +4158,26 @@ TEST(a_texture_over_an_iosurface_draws_into_the_surfaces_memory) {
     for (uint32_t y = 0; all && y < 64; y++)
         for (uint32_t x = 0; all && x < 64; x++) all = memcmp(px.data() + y * 256 + x * 4, want, 4) == 0;
     CHECK(all);
-    // the surface outlives its buffer: both textures and the command buffer that kept it gone, the handle closed once,
-    // the pixels kept
+    // the surface outlives its buffer: both textures and the command buffer that kept it gone, the buffer kept for the
+    // next wrap of the surface (the window server wraps its display's page anew every frame) until sixteen others have been
+    // wrapped since, then the handle closed once, the pixels kept
     cb.reset();
     const uint32_t withSurface = r.fake->liveBuffers();   // (the queue keeps buffers of its own past a command buffer)
+    const Buffer* kept = t->buffer().get();
     t.reset();
     CHECK_EQ(r.fake->liveBuffers(), withSurface);         // the other texture holds the surface's buffer still
     t2.reset();
-    CHECK_EQ(r.fake->liveBuffers(), withSurface - 1);
+    CHECK_EQ(r.fake->liveBuffers(), withSurface);         // ... and now the kept ones
+    auto t3 = Texture::wrapSurface(*r.gpu, 7, d, &why);
+    CHECK(t3 != nullptr && t3->buffer().get() == kept && t3->bytesPerRow() == 256u);   // (from the kept one: no kernel call)
+    CHECK_EQ(r.fake->liveBuffers(), withSurface);
+    t3.reset();
+    for (uint32_t k = 0; k < 16; k++) {
+        r.fake->addSurface(20 + k, 64, 64, 256, kBGRA);
+        auto o = Texture::wrapSurface(*r.gpu, 20 + k, d, &why);
+        CHECK(o != nullptr);
+    }
+    CHECK_EQ(r.fake->liveBuffers(), withSurface - 1 + 16);   // surface 7's let go, the sixteen others kept
     px = r.fake->surfaceBytes(7);
     CHECK(px.size() >= 4 && memcmp(px.data(), want, 4) == 0);
     // ...and a surface whose rows start at an offset and are 320 bytes apart (64-aligned, not 256-aligned): the Clear
@@ -3584,6 +4213,52 @@ TEST(a_texture_over_an_iosurface_draws_into_the_surfaces_memory) {
         CHECK(head);
         CHECK_EQ(q[128 + 48 * 4], 0u);   // past the width in the first row: not the texture's
     }
+}
+
+// One plane of a '420f' surface as a plain texture (PosterBoard's kernel writes the luma through R8Uint): the plane's rows
+// from the offset the caller read off the surface, its own pitch, a format of its element's bytes -- and refused by
+// name when the element, the size, the alignment or the memory is wrong.
+TEST(a_plane_of_a_two_plane_surface_is_a_texture_of_its_own) {
+    using namespace a6xx;
+    Rig r;
+    const uint32_t k420f = 0x34323066u;
+    r.fake->addSurface(13, 64, 64, 128, k420f, 0, 2);
+    TextureDesc d;
+    d.format = PixelFormat::kR8Uint;
+    d.width = d.height = 64;
+    d.usage = kTextureUsageWrite;
+    std::string why;
+    const Texture::PlaneView luma{0, 128, 64, 64, 1}, chroma{128 * 64, 128, 32, 32, 2};
+    auto y = Texture::wrapSurfacePlane(*r.gpu, 13, d, luma, &why);
+    CHECK(y != nullptr);
+    if (y == nullptr) {
+        std::fprintf(stderr, "  %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(y->gpuAddress(), y->buffer()->gpuAddress());
+    CHECK_EQ(y->bytesPerRow(), uint64_t(128));
+    TextureDesc c = d;
+    c.format = PixelFormat::kRG8Unorm;
+    c.width = c.height = 32;
+    c.usage = kTextureUsageRead;
+    auto uv = Texture::wrapSurfacePlane(*r.gpu, 13, c, chroma, &why);
+    CHECK(uv != nullptr);
+    if (uv != nullptr) CHECK_EQ(uv->gpuAddress(), uv->buffer()->gpuAddress() + 128 * 64);
+    auto refusedWith = [&](const TextureDesc& desc, const Texture::PlaneView& p, const char* want) {
+        std::string w;
+        CHECK(Texture::wrapSurfacePlane(*r.gpu, 13, desc, p, &w) == nullptr);
+        CHECK(has(w, want));
+        if (!has(w, want)) std::fprintf(stderr, "  got \"%s\"\n", w.c_str());
+    };
+    TextureDesc wide = d;
+    wide.format = PixelFormat::kRGBA8Unorm;   // (four bytes a pixel over a one-byte plane, the whole width: past the row)
+    refusedWith(wide, luma, "a format of the element's bytes, and the plane's size at most");
+    TextureDesc big = d;
+    big.height = 65;
+    refusedWith(big, luma, "the plane's size at most");
+    const Texture::PlaneView odd{8, 128, 64, 64, 1}, past{128 * 64 * 2, 128, 64, 64, 1};
+    refusedWith(d, odd, "multiples of 64 bytes");
+    refusedWith(d, past, "the rows inside the surface");
 }
 
 // CoreAnimation's YCbCr8_420_2P (500) over a '420f' surface: one texture of both planes, the luma at the surface's
@@ -3681,6 +4356,13 @@ TEST(a_texture_over_an_iosurface_refuses_what_the_gpu_cannot_take) {
     TextureDesc z = d;
     z.format = PixelFormat::kDepth32Float;
     refusedWith(5, z, "a depth texture is tiled, a surface's rows are linear");
+    // a surface is one level of one sample a pixel: there is no memory in it for more
+    TextureDesc levels = d;
+    levels.mipLevels = 3;
+    refusedWith(2, levels, "one level");
+    TextureDesc samples = d;
+    samples.samples = 4;
+    refusedWith(2, samples, "one level");
     // a refused wrap leaves no buffer open (the surface's own was closed again)
     CHECK_EQ(r.fake->liveBuffers(), 0u);
 }
@@ -3760,6 +4442,21 @@ TEST(an_indexed_draw_is_the_seven_word_form_with_primitive_restart) {
     CHECK_EQ(e32.reg(REG_A6XX_VFD_INDEX_OFFSET), 1u);
     auto cb32 = drawOnce(r, attrProgram(), pass, d32, render::Options{}, vsb5);
     CHECK(cb32->status() == CommandBuffer::kCompleted);
+    // a base vertex below zero: indices 100 to 102 of a list whose first hundred vertices were left out
+    const uint32_t far[3] = {100, 101, 102};
+    auto ibFar = bufferWith(r, far, sizeof far);
+    Draw dFar = wholeDraw(3);
+    dFar.indexBuffer = ibFar.get();
+    dFar.indexType = 1;
+    dFar.baseVertex = -100;
+    auto cbFar = drawOnce(r, attrProgram(), pass, dFar, render::Options{}, vsb5);
+    CHECK(cbFar->status() == CommandBuffer::kCompleted);
+    if (cbFar->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cbFar->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().lastDraw.vertexIndexOffset, 0xffffff9cu);
+    // ...and one under the first index, which would be vertex -1
+    dFar.baseVertex = -101;
+    CHECK(drawOnce(r, attrProgram(), pass, dFar, render::Options{}, vsb5)->status() == CommandBuffer::kError);
+    CHECK(has(r.fake->stats().lastFault, "vertex attribute 0: vertex 4294967295's element ends at byte"));
     // an index past what the vertex buffer holds (index 9 + base 1 = vertex 10 of 5) is the fake's to catch: it reads
     // the indices; drawn from offset 0 the 9 is in the draw
     Draw bad = d32;
@@ -3800,9 +4497,6 @@ TEST(an_indexed_or_instanced_draw_refuses_what_it_cannot_serve) {
     x.vertexCount = ib->length() / 2 + 1;
     refusedWith(attrProgram(), x, ("a draw of " + std::to_string(ib->length() / 2 + 1) + " indices from an index buffer holding " + std::to_string(ib->length() / 2) +
                                    " past its offset").c_str());
-    x = d;
-    x.baseVertex = -1;
-    refusedWith(attrProgram(), x, "a base vertex of -1: a negative one is not served (VFD_INDEX_OFFSET is added unsigned)");
     // per instance: the last instance step past the buffer
     Program inst = attrProgram();
     inst.vertexDescriptor.layouts[0] = VertexLayout{12, VertexStep::kPerInstance, 1};
@@ -3945,12 +4639,14 @@ TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
     Encoded flat(r, flatProgram(), pass, wholeDraw());
     CHECK_EQ(flat.reg(REG_A6XX_SP_IBO_COUNT), 0u);
     CHECK_EQ(flat.find(CP_LOAD_STATE6), size_t(-1));
-    // refused: nothing bound; the two stages at one index with different buffers (one table for both)
+    // nothing bound: turnip's null descriptor in the slot, which a load reads as 0 (an unbound buffer the draw never
+    // reads -- VFX's prev_next -- must not cost the draw); refused: the two stages at one index with different buffers
+    // (one table for both)
     Encoded none(r, p, pass, wholeDraw(6));
-    CHECK(!none.ok);
-    expectRefusal(none.error, "tri_dpos_vs_air: no buffer bound at index 0 (a device buffer it addresses)");
+    CHECK(none.ok);
+    if (!none.ok) std::printf("       %s\n", none.error.c_str());
     // a slot below the highest left unbound (mask_color_fragment's 1): turnip's null descriptor there, the bound one
-    // after it; the highest unbound is still refused
+    // after it; the highest unbound gets the null descriptor as well
     {
         Program gap = p;
         gap.vs.k.numSsbos = 2;
@@ -3967,9 +4663,32 @@ TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
         Bindings first;
         first.buffers = {Binding{pos.get(), 0}};
         Encoded et(r, gap, pass, wholeDraw(6), render::Options{}, first);
-        CHECK(!et.ok);
-        expectRefusal(et.error, "tri_dpos_vs_air: no buffer bound at index 1 (a device buffer it addresses)");
+        CHECK(et.ok);
+        if (!et.ok) std::printf("       %s\n", et.error.c_str());
+        CHECK_EQ(et.reg(REG_A6XX_SP_IBO_COUNT), 2u);
+        CHECK(memcmp(et.tableWords() + render::kTableVsAt / 4 + 16, zeros, sizeof zeros) == 0);
     }
+    // two such draws are one pass; a barrier between them ends it when the first may have stored something, and only then
+    for (uint32_t writes : {3u, 0u}) {
+        for (bool barrier : {false, true}) {
+            Program stores = p;
+            stores.ssboWrites = uint8_t(writes);
+            const uint32_t before = r.fake->stats().passes;
+            auto b = r.queue->commandBuffer();
+            render::Options sysmem;
+            sysmem.gmem = false;
+            CHECK(b->draw(stores, pass, wholeDraw(6), vsb, Bindings{}, sysmem));
+            if (barrier) b->barrier();
+            RenderPass on = pass;
+            on.load = LoadAction::kLoad;
+            CHECK(b->draw(stores, on, wholeDraw(6), vsb, Bindings{}, sysmem));
+            b->commit();
+            b->waitUntilCompleted();
+            CHECK(b->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().passes - before, barrier && writes != 0 ? 2u : 1u);
+        }
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
     auto other = bufferWith(r, xy, sizeof xy);
     Program both = p;
     both.fs.k.numSsbos = 1;
@@ -4062,7 +4781,8 @@ TEST(draws_into_the_same_attachments_share_one_pass) {
 
 // A command buffer let go of right after its commit is destroyed by the queue's own thread, the queue holding the last
 // reference: its buffers go back to the pool then without the queue's lock (taking that lock there hung the window
-// server at boot). Fifty such, then one waited for: they all ran, and the pool gave their slabs to the later ones.
+// server at boot). Fifty such: they all ran, and the pool gave their slabs to the later ones. Every fifth is waited for
+// before the next is made, so that how many are alive at once is not a race between this thread and the queue's.
 TEST(a_command_buffer_released_in_flight_gives_its_buffers_back) {
     Rig r;
     auto t = target(r);
@@ -4072,13 +4792,12 @@ TEST(a_command_buffer_released_in_flight_gives_its_buffers_back) {
         auto cb = r.queue->commandBuffer();
         for (int k = 0; k < 3; k++) CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
         cb->commit();
+        if (i % 5 == 4) {
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+        }
     }
-    auto last = r.queue->commandBuffer();
-    CHECK(last->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
-    last->commit();
-    last->waitUntilCompleted();
-    CHECK(last->status() == CommandBuffer::kCompleted);
-    CHECK(r.fake->liveBuffers() < 40u);   // (each of the 51 made its own slab and stamps without the pool: over 100)
+    CHECK(r.fake->liveBuffers() < 40u);   // (each of the 50 made its own slab and stamps without the pool: over 100)
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
@@ -4137,6 +4856,24 @@ TEST(draws_take_their_tables_and_programs_from_a_few_buffers_and_upload_changed_
     const auto at = r.fake->memory(r.fake->stats().lastDraw.vsProgram, 4ull * words.size());
     CHECK_EQ(at.size(), 4ull * words.size());
     CHECK(at.size() == 4ull * words.size() && std::memcmp(at.data(), words.data(), at.size()) == 0);
+    // ...and in tiles, where the program's state is a group kept for the pass
+    {
+        auto big = target(r, 828, 1792);
+        RenderPass tiled;
+        tiled.color0 = big.get();
+        render::Options o;
+        o.gmem = true;
+        auto cb3 = r.queue->commandBuffer();
+        CHECK(cb3->draw(p, tiled, wholeDraw(6, 828, 1792), Bindings{}, Bindings{}, o));
+        words.back() ^= 0x3c3c3c3cu;
+        CHECK(cb3->draw(p, tiled, wholeDraw(6, 828, 1792), Bindings{}, Bindings{}, o));
+        cb3->commit();
+        cb3->waitUntilCompleted();
+        CHECK(cb3->status() == CommandBuffer::kCompleted);
+        CHECK(r.fake->stats().tiles > 8u);
+        const auto now = r.fake->memory(r.fake->stats().lastDraw.vsProgram, 4ull * words.size());
+        CHECK(now.size() == 4ull * words.size() && std::memcmp(now.data(), words.data(), now.size()) == 0);
+    }
     // and the unchanged FS was uploaded once: the same address in both draws is all one submission shows, so this
     // compares the last draw's FS words with the program's
     const auto fs = r.fake->memory(r.fake->stats().lastDraw.fsProgram, 4ull * base.fs.k.numWords);
@@ -4291,11 +5028,11 @@ TEST(a_draw_writes_two_colour_targets_each_into_its_own_attachment) {
 }
 
 // A framebuffer fetch: tri_fb_fs reads [[color(0)]] through ir3's isamm at the slot after its textures (it has none:
-// slot 0), so colour attachment 0's sampled descriptor goes there. With fbReadOrdered the rasterizer keeps the fetches in
-// raster order (GRAS_SC_CNTL.SINGLE_PRIM_MODE FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem) and there is no barrier; by
-// default, before the draw the colour CCU is flushed on the draw table's own word and the texture caches invalidated,
-// so that it reads what the draws before it wrote. Two such draws in one pass: each its own flush, on its
-// own table.
+// slot 0), so colour attachment 0's sampled descriptor goes there. Before the draw in sysmem the colour CCU is flushed on
+// the draw table's own word and the texture caches invalidated, so that it reads what the draws before it wrote, and
+// the rasterizer keeps the draw's own primitives in raster order (GRAS_SC_CNTL.SINGLE_PRIM_MODE
+// FLUSH_PER_OVERLAP_AND_OVERWRITE), which the barrier cannot; fbReadOrderedSysmem off leaves NO_FLUSH. Two such draws
+// in one pass: each its own flush, on its own table.
 TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_before_it) {
     using namespace a6xx;
     Rig r;
@@ -4306,14 +5043,21 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
     RenderPass pass;
     pass.color0 = t.get();
     {
-        // In sysmem a fetch is never left to the rasterizer's ordering (FLUSH_PER_OVERLAP_AND_OVERWRITE flushes at every
-        // overlap): the barrier, NO_FLUSH. In a tile it is: FLUSH_PER_OVERLAP, and the texture caches dropped before the
-        // first fetching draw of a run alone (a CACHE_INVALIDATE before the draw; none for the one after it).
+        // In sysmem a fetch is never left to the rasterizer's ordering ALONE: the barrier, and
+        // FLUSH_PER_OVERLAP_AND_OVERWRITE for the draw's own primitives over each other (NO_FLUSH with
+        // fbReadOrderedSysmem off). In a tile it is: FLUSH_PER_OVERLAP, and the texture caches dropped before the first
+        // fetching draw of a run alone (a CACHE_INVALIDATE before the draw; none for the one after it).
         render::Options ord;
         ord.fbReadOrdered = true;
         Encoded o(r, fb, pass, wholeDraw(6), ord);
         CHECK(o.ok);
-        CHECK_EQ(o.reg(REG_A6XX_GRAS_SC_CNTL) & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK, 0u);
+        CHECK_EQ((o.reg(REG_A6XX_GRAS_SC_CNTL) & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT,
+                 uint32_t(FLUSH_PER_OVERLAP_AND_OVERWRITE));
+        render::Options unord = ord;
+        unord.fbReadOrderedSysmem = false;
+        Encoded u(r, fb, pass, wholeDraw(6), unord);
+        CHECK(u.ok);
+        CHECK_EQ(u.reg(REG_A6XX_GRAS_SC_CNTL) & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK, 0u);
         auto invalidates = [&](const pm4::Stream& st) {
             uint32_t n = 0;
             for (size_t i = 0; i + 1 < st.words().size();) {
@@ -4579,6 +5323,7 @@ TEST(a_stencil_attachment_is_the_s8_plane_and_its_test_the_draws_state) {
     pass.depth = ds.get();
     pass.stencil = ds.get();
     pass.stencilLoad = LoadAction::kClear;
+    pass.stencilStore = StoreAction::kStore;   // (kept: in sysmem, as above)
     pass.clearStencil = 0x5a;
     Draw d = wholeDraw(6);
     d.stencil.enabled = true;
@@ -4714,6 +5459,8 @@ TEST(an_occlusion_query_adds_the_draws_samples_to_its_word) {
     refusedWith(d, "a visibility result at offset 4: a multiple of 8 with its 8 bytes inside the 64-byte buffer");
     d.visibilityOffset = 64;
     refusedWith(d, "a visibility result at offset 64: a multiple of 8 with its 8 bytes inside the 64-byte buffer");
+    d.visibilityOffset = 0ull - 8;   // a multiple of 8 whose +8 wraps to 0: refused, so the GPU never writes before the buffer
+    refusedWith(d, "a visibility result at offset 18446744073709551608: a multiple of 8 with its 8 bytes inside the 64-byte buffer");
 }
 
 // --- multisampling: a 4x target drawn into under the pass's count, cleared as its memory, resolved by the 2D engine -------
@@ -4738,7 +5485,7 @@ TEST(a_multisample_pass_draws_under_its_count) {
     auto ms = msTarget(r);
     RenderPass pass;
     pass.color0 = ms.get();
-    // a pipeline of one sample into it draws at the attachments' count, as an Apple GPU does without API validation
+    // a pipeline of one sample into it draws at the attachments' count, as an Apple GPU does without API tests
     // (SiriUICore's orb): the same MSAA state as a pipeline of four
     Encoded oneSample(r, flatProgram(), pass, wholeDraw());
     CHECK(oneSample.ok);
@@ -4773,7 +5520,85 @@ TEST(a_multisample_pass_draws_under_its_count) {
     mixed.more[0].texture = one.get();
     Encoded m(r, p, mixed, wholeDraw());
     CHECK(!m.ok);
-    expectRefusal(m.error, "colour attachment 1 has 1 sample(s) beside another attachment's 4: a pass's attachments share one sample count");
+    expectRefusal(m.error, "colour attachment 1 has 1 sample(s), and the one before it another count: a pass's attachments share one sample count");
+}
+
+// A fetch reads the layer, face or plane the pass draws into, and zeros where the pass has no such attachment
+TEST(a_draw_reads_the_slice_of_its_target_it_draws_into) {
+    using namespace a6xx;
+    Rig r;
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    TextureDesc desc;
+    desc.type = TextureType::k2DArray, desc.format = PixelFormat::kBGRA8Unorm, desc.width = desc.height = 64, desc.depth = 3, desc.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    std::string why;
+    auto layers = Texture::make(*r.gpu, desc, &why);
+    CHECK(layers != nullptr);
+    if (layers == nullptr) return;
+    RenderPass pass;
+    pass.color0 = layers.get(), pass.slice = 2;
+    Encoded e(r, fb, pass, wholeDraw(6));
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    const uint32_t* d = e.tableWords() + render::kTableFsAt / 4;
+    CHECK_EQ(d[4] | uint64_t(d[5] & A6XX_TEX_CONST_5_BASE_HI__MASK) << 32, layers->gpuAddress() + 2 * layers->sliceBytes());
+    const TexConst first = layers->levelDescriptor(0);
+    CHECK(memcmp(d, first.dword, 16) == 0 && (d[5] & ~A6XX_TEX_CONST_5_BASE_HI__MASK) == (first.dword[5] & ~A6XX_TEX_CONST_5_BASE_HI__MASK) && memcmp(d + 6, first.dword + 6, 40) == 0);
+    auto flat = target(r);
+    RenderPass other;
+    other.more[0].texture = flat.get();
+    Encoded none(r, fb, other, wholeDraw(6));
+    CHECK(none.ok);
+    if (!none.ok) std::printf("       %s\n", none.error.c_str());
+    const uint32_t zeros[16] = {};
+    CHECK(memcmp(none.tableWords() + render::kTableFsAt / 4, zeros, 64) == 0);
+}
+
+// A draw that reads a multisample target (framebuffer fetch: Maps' roads, shores and hillshade blend with what is under
+// them so) reads its own sample of it, run once a sample: the stage as lowerFbRead compiles it for 4 samples -- its
+// fetch slot a 2D multisample one (isamm), the sample id read, per_samp -- gets the target's own multisample descriptor
+// (not a 2D view of its rows, which addresses the samples side by side as pixels: another place of the picture) and
+// PER_SAMP_MODE. A stage compiled for the other count is refused by name, in either direction.
+TEST(a_draw_that_reads_a_multisample_target_reads_its_own_sample_once_a_sample) {
+    using namespace a6xx;
+    Rig r;
+    auto ms = msTarget(r);
+    RenderPass pass;
+    pass.color0 = ms.get();
+    Program single{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    single.samples = 4;
+    {
+        Encoded e(r, single, pass, wholeDraw(6));
+        CHECK(!e.ok);
+        expectRefusal(e.error, "tri_fb_fs_air reads [[color(0)]] through framebuffer fetch compiled for a single-sample target, and the attachment has 4 "
+                               "sample(s): the program is made for the pass's count (gpu_program_new_bitcode_samples)");
+    }
+    Program fb = single;
+    for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
+        if (fb.fs.k.textures[i].fbTarget != 0) fb.fs.k.textures[i].dim = kTexDimMS;
+    }
+    fb.fs.perSamp = 1;
+    fb.fs.sampleIdRegid = regid(1, 0);
+    Encoded e(r, fb, pass, wholeDraw(6));
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    const TexConst want = ms->sampledDescriptor();
+    CHECK(memcmp(e.tableWords() + render::kTableFsAt / 4, want.dword, 64) == 0);
+    CHECK_EQ((want.dword[0] & A6XX_TEX_CONST_0_SAMPLES__MASK), A6XX_TEX_CONST_0_SAMPLES(MSAA_FOUR));
+    CHECK_EQ(e.reg(REG_A6XX_RB_SAMPLE_CNTL), A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SAMPLE_CNTL), A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL),
+             A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID | A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE(FRAGCOORD_SAMPLE));
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_RAS_MSAA_CNTL), 2u);
+    // the same stage into a single-sample target: refused, as the single-sample one into the 4x target is
+    auto one = target(r);
+    RenderPass flat;
+    flat.color0 = one.get();
+    Program fb1 = fb;
+    fb1.samples = 1;
+    Encoded f(r, fb1, flat, wholeDraw(6));
+    CHECK(!f.ok);
+    expectRefusal(f.error, "tri_fb_fs_air reads [[color(0)]] through framebuffer fetch compiled for a multisample target, and the attachment has 1 "
+                           "sample(s): the program is made for the pass's count (gpu_program_new_bitcode_samples)");
 }
 
 TEST(a_multisample_texture_is_cleared_whole_and_resolved_to_the_mean) {
@@ -4818,7 +5643,7 @@ TEST(a_multisample_texture_is_cleared_whole_and_resolved_to_the_mean) {
     expectRefusal(cb->error(), "a copy into a multisample texture: its samples are drawn, cleared or resolved from, not copied into");
     cb = r.queue->commandBuffer();
     CHECK(!cb->blit(*ms, 0, render::BlitRect{0, 0, 64, 64}, *out, 0, render::BlitRect{0, 0, 32, 32}, true));
-    expectRefusal(cb->error(), "a resolve that scales or filters: a multisample source is resolved pixel for pixel");
+    expectRefusal(cb->error(), "a resolve that scales: a multisample source is resolved pixel for pixel");
 }
 
 // A depth texture sampled (a shadow map's lookup): tri_shadow_fs compares each pixel's texel of a Depth32Float texture
@@ -4895,6 +5720,77 @@ TEST(a_draw_culls_as_its_cull_mode_and_winding_say) {
     expectRefusal(e.error, "cull mode 3, winding 0: MTLCullMode is 0 to 2, MTLWinding 0 or 1");
 }
 
+// A depth bias: the switch in GRAS_SU_CNTL and the three numbers, slope first; none of it for a draw without one, whatever
+// bound it names, and one that is no number is refused
+TEST(a_draw_biases_its_depth) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    auto words = [&](DepthBias bias, uint32_t out[4]) {
+        Draw d = wholeDraw();
+        d.bias = bias;
+        Encoded e(r, flatProgram(), pass, d);
+        CHECK(e.ok);
+        out[0] = e.reg(REG_A6XX_GRAS_SU_CNTL) & A6XX_GRAS_SU_CNTL_POLY_OFFSET;
+        out[1] = e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE);
+        out[2] = e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET);
+        out[3] = e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP);
+    };
+    uint32_t w[4];
+    words(DepthBias{2, 1.5f, 0.25f}, w);
+    CHECK_EQ(w[0], A6XX_GRAS_SU_CNTL_POLY_OFFSET);
+    CHECK_EQ(w[1], 0x3fc00000u);
+    CHECK_EQ(w[2], 0x40000000u);
+    CHECK_EQ(w[3], 0x3e800000u);
+    words(DepthBias{0, 0, 0.25f}, w);
+    CHECK_EQ(w[0] | w[1] | w[2] | w[3], 0u);
+    Draw bad = wholeDraw();
+    bad.bias.slope = NAN;
+    Encoded e(r, flatProgram(), pass, bad);
+    CHECK(!e.ok);
+    expectRefusal(e.error, "a depth bias that is not a finite number");
+}
+
+// Metal's depth clip mode: Clamp takes the near and the far plane's cut away and clamps instead, in the clipper and in the
+// depth block both; Clip is what a draw has otherwise
+TEST(a_draw_clamps_its_depth_when_asked) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto z = depthTarget(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.depth = z.get();
+    for (bool clamp : {false, true}) {
+        Draw d = wholeDraw();
+        d.depth = DepthState{1, true};
+        d.depthClamp = clamp;
+        Encoded e(r, flatProgram(), pass, d);
+        CHECK(e.ok);
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_CNTL), clamp ? 0xe6u : 0xc0u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_CNTL) & A6XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE, clamp ? A6XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE : 0u);
+    }
+}
+
+// Metal's fill mode: the polygon mode of the primitive control and of the varyings' block, both, lines or triangles
+TEST(a_draw_outlines_its_triangles_when_asked) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    for (bool outlined : {true, false}) {
+        Draw d = wholeDraw();
+        d.outlined = outlined;
+        Encoded e(r, flatProgram(), pass, d);
+        CHECK(e.ok);
+        CHECK_EQ(e.reg(REG_A6XX_PC_POLYGON_MODE), outlined ? uint32_t(POLYMODE6_LINES) : uint32_t(POLYMODE6_TRIANGLES));
+        CHECK_EQ(e.reg(REG_A6XX_VPC_POLYGON_MODE), outlined ? uint32_t(POLYMODE6_LINES) : uint32_t(POLYMODE6_TRIANGLES));
+    }
+}
+
 // A slice as a render target (sokol's cubemaprt draws each face of a cube): RB_MRT_BASE the face's memory, slices
 // sliceBytes apart; face 0 is the control (the texture's own address), and a face past the six is refused.
 TEST(a_draw_into_a_cube_face_aims_at_that_face) {
@@ -4928,6 +5824,64 @@ TEST(a_draw_into_a_cube_face_aims_at_that_face) {
     Encoded e6(r, flatProgram(), pass, wholeDraw());
     CHECK(!e6.ok);
     expectRefusal(e6.error, "slice 6 of a texture of 6");
+}
+
+// Two passes into one cube, face 0 then face 3, in one command buffer and neither asking for a Clear (each face of a
+// cube map drawn by an encoder of its own, its load action Load or DontCare): the second is a pass of its own aimed at
+// face 3, not a draw joined to face 0's pass. The same for a depth array's layers (a shadow map's cascades), whose
+// depth slice alone differs. The control: two draws into face 0 still share their one pass.
+TEST(a_draw_into_another_slice_of_the_same_texture_begins_a_pass_of_its_own) {
+    Rig r;
+    TextureDesc d;
+    d.type = TextureType::kCube;
+    d.width = d.height = 64;
+    d.depth = 6;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    TextureDesc zd;
+    zd.type = TextureType::k2DArray;
+    zd.format = PixelFormat::kDepth32Float;
+    zd.width = zd.height = 64;
+    zd.depth = 4;
+    zd.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    std::string why;
+    auto cube = Texture::make(*r.gpu, d, &why);
+    auto z = cube != nullptr ? Texture::make(*r.gpu, zd, &why) : nullptr;
+    CHECK(z != nullptr);
+    if (z == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    auto run = [&](const RenderPass& a, const RenderPass& b, const Draw& dr) {
+        const uint32_t before = r.fake->stats().passes;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), a, dr, Bindings{}, Bindings{}));
+        CHECK(cb->draw(flatProgram(), b, dr, Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        return r.fake->stats().passes - before;
+    };
+    RenderPass face0;
+    face0.color0 = cube.get();
+    face0.load = LoadAction::kDontCare;
+    RenderPass face3 = face0;
+    face3.slice = 3;
+    CHECK_EQ(run(face0, face0, wholeDraw()), 1u);
+    CHECK_EQ(run(face0, face3, wholeDraw()), 2u);
+    CHECK_EQ(r.fake->stats().lastDraw.mrtBase, cube->gpuAddress() + 3 * cube->sliceBytes());
+    auto t = target(r);
+    RenderPass layer0;
+    layer0.color0 = t.get();
+    layer0.depth = z.get();
+    layer0.depthLoad = LoadAction::kDontCare;
+    RenderPass layer2 = layer0;
+    layer2.depthSlice = 2;
+    Draw dr = wholeDraw();
+    dr.depth = DepthState{1, true};
+    CHECK_EQ(run(layer0, layer2, dr), 2u);
+    CHECK_EQ(r.fake->stats().lastDraw.depthBase, z->gpuAddress() + 2 * z->sliceBytes());
+    CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
 // A depth texture of mip levels (sokol's miprender draws every level with depth): each level its own tiled layout, the
@@ -5077,6 +6031,20 @@ TEST(append_runs_another_command_buffers_work_after_this_ones) {
         CHECK_EQ(s.draws - before, 2u);
         CHECK_EQ(s.lastDraw.numIndices, aFirst ? 6u : 3u);
     }
+    // one whose work was taken may record more, for itself: its programs and tables named again
+    {
+        auto parent = r.queue->commandBuffer(), a = r.queue->commandBuffer();
+        CHECK(a->draw(p, pass, wholeDraw(3), Bindings{}, Bindings{}));
+        CHECK(parent->append(*a));
+        CHECK(a->draw(p, pass, wholeDraw(6), Bindings{}, Bindings{}));
+        for (const auto& cb : {parent, a}) {
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        if (r.fake->stats().faults != 0) std::printf("       %s\n", r.fake->stats().lastFault.c_str());
+    }
     auto parent = r.queue->commandBuffer();
     auto bad = r.queue->commandBuffer();
     Draw zero = wholeDraw(3);
@@ -5084,6 +6052,43 @@ TEST(append_runs_another_command_buffers_work_after_this_ones) {
     CHECK(!bad->draw(p, pass, zero, Bindings{}, Bindings{}));
     CHECK(!parent->append(*bad));
     CHECK(parent->error().find("a draw of 0 vertices") != std::string::npos);
+}
+
+// levels are made of every format a shader filters, the signed and the 16-bit ones too: each texel the mean of its four
+TEST(generate_mipmaps_of_signed_and_16_bit_formats) {
+    struct Case { PixelFormat format; uint32_t bytes; int32_t lo, hi, mean; };
+    const Case cases[] = {{PixelFormat::kRGBA8Snorm, 1, -100, 60, -20}, {PixelFormat::kR8Snorm, 1, -127, 127, 0},
+                          {PixelFormat::kRGBA16Unorm, 2, 1000, 60001, 30501}, {PixelFormat::kRG16Snorm, 2, -30000, 10000, -10000}};
+    for (const Case& c : cases) {
+        Rig r;
+        std::string why;
+        TextureDesc d;
+        d.format = c.format;
+        d.width = d.height = 16;
+        d.mipLevels = 2;
+        d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        auto t = Texture::make(*r.gpu, d, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) return;
+        const uint32_t channels = t->info().bytesPerPixel / c.bytes, row = 16 * t->info().bytesPerPixel;
+        std::vector<uint8_t> in(16 * row), out(8 * row / 2);
+        for (uint32_t i = 0; i < 256 * channels; i++) {
+            const uint32_t x = i / channels % 16, y = i / channels / 16;
+            const int32_t v = (x + y) % 2 ? c.lo : c.hi;
+            memcpy(in.data() + i * c.bytes, &v, c.bytes);
+        }
+        CHECK(t->replace(0, 0, 0, 16, 16, in.data(), row, &why));
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->generateMipmaps(*t));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        CHECK(t->read(1, 0, 0, 8, 8, out.data(), row / 2, &why));
+        uint32_t wrong = 0;
+        for (uint32_t i = 0; i < 64 * channels; i++) wrong += memcmp(out.data() + i * c.bytes, &c.mean, c.bytes) != 0;
+        CHECK_EQ(wrong, 0u);
+    }
 }
 
 // generateMipmaps of a cube: every face's levels from its own level 0 (a blit addresses slice 0 alone, so each
@@ -5121,6 +6126,174 @@ TEST(generate_mipmaps_of_a_cube_makes_each_faces_own_levels) {
     CHECK(all40);
     CHECK(zeros);
     CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+TEST(a_copy_names_the_slices_it_goes_between) {
+    Rig r;
+    std::string why;
+    // a rectangle of layer 2 level 1 of an array into a 3D texture's plane 3, that plane into a cube's face 5, and that
+    // face shifted within itself: what lies in the slices beside them stays
+    const auto make = [&](TextureType type, uint32_t depth, uint32_t levels) {
+        TextureDesc t;
+        t.type = type;
+        t.format = PixelFormat::kRGBA8Unorm;
+        t.width = t.height = 16 * levels;
+        t.depth = depth;
+        t.mipLevels = levels;
+        t.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        return Texture::make(*r.gpu, t, &why);
+    };
+    auto array = make(TextureType::k2DArray, 4, 2), planes = make(TextureType::k3D, 5, 1), cube = make(TextureType::kCube, 6, 1);
+    CHECK(array != nullptr && planes != nullptr && cube != nullptr);
+    if (array == nullptr || planes == nullptr || cube == nullptr) return;
+    CHECK_EQ(array->slices(), 4u);
+    std::vector<uint32_t> in(16 * 16), out(16 * 16);
+    for (uint32_t i = 0; i < 256; i++) in[i] = 0x01000000u + i;
+    CHECK(array->replaceSlices(1, 0, 0, 2, 16, 16, 1, in.data(), 64, 1024, &why));
+    auto cb = r.queue->commandBuffer();
+    using R = render::BlitRect;
+    CHECK(cb->blit(*array, 1, R{4, 5, 8, 7, 2}, *planes, 0, R{1, 2, 8, 7, 3}, false));
+    CHECK(cb->blit(*planes, 0, R{0, 0, 16, 16, 3}, *cube, 0, R{0, 0, 16, 16, 5}, false));
+    CHECK(cb->blit(*cube, 0, R{1, 2, 8, 7, 5}, *cube, 0, R{2, 3, 8, 7, 5}, false));
+    CHECK(cb->blit(*cube, 0, R{0, 0, 16, 16, 5}, *cube, 0, R{0, 0, 16, 16, 1}, false));   // (one rectangle in two faces: a copy)
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    for (uint32_t face = 0; face < 6; face++) {
+        CHECK(cube->readSlices(0, 0, 0, face, 16, 16, 1, out.data(), 64, 1024, &why));
+        uint32_t wrong = 0;
+        for (uint32_t y = 0; y < 16; y++) {
+            for (uint32_t x = 0; x < 16; x++) {
+                const bool second = x >= 2 && x < 10 && y >= 3 && y < 10, first = x >= 1 && x < 9 && y >= 2 && y < 9;
+                uint32_t want = second ? in[(y - 3 + 5) * 16 + x - 2 + 4] : first ? in[(y - 2 + 5) * 16 + x - 1 + 4] : 0;
+                if (face != 1 && face != 5) want = 0;
+                wrong += out[y * 16 + x] != want;
+            }
+        }
+        CHECK_EQ(wrong, 0u);
+    }
+    // past the last of them
+    auto bad = r.queue->commandBuffer();
+    CHECK(!bad->blit(*cube, 0, R{0, 0, 16, 16, 6}, *cube, 0, R{0, 0, 16, 16, 0}, false));
+    CHECK(bad->error().find("a copy from slice 6 of 6 into slice 0 of 6") != std::string::npos);
+}
+
+TEST(rows_go_between_a_buffer_and_a_texture_at_any_stride) {
+    Rig r_;
+    std::string why;
+    // each: a texture, and where a picture of it goes in and comes out again. The strides are what a caller has: rows of
+    // 64, of one pixel more than the picture, and at an address that is no whole number of pixels
+    static const struct {
+        const char* what;
+        TextureType type;
+        PixelFormat format;
+        uint32_t side, depth, levels, level, x, y, z, w, h, d;
+        uint64_t offset, bytesPerRow, bytesPerImage;
+    } kCases[] = {
+        {"aligned", TextureType::k2D, PixelFormat::kRGBA8Unorm, 32, 1, 1, 0, 3, 5, 0, 16, 9, 1, 64, 128, 0},
+        {"rows of any length", TextureType::k2D, PixelFormat::kRGBA8Unorm, 32, 1, 2, 1, 1, 2, 0, 13, 7, 1, 20, 56, 0},
+        {"an odd address", TextureType::k2D, PixelFormat::kRGBA8Unorm, 32, 1, 1, 0, 30, 0, 0, 2, 32, 1, 3, 9, 0},
+        {"one row", TextureType::k2D, PixelFormat::kR8Unorm, 32, 1, 1, 0, 1, 31, 0, 31, 1, 1, 1, 0, 0},
+        {"two layers", TextureType::k2DArray, PixelFormat::kRGBA8Unorm, 32, 4, 2, 1, 0, 0, 1, 16, 16, 2, 0, 64, 1024},
+        {"a cube's face", TextureType::kCube, PixelFormat::kRGBA8Unorm, 16, 6, 1, 0, 4, 4, 5, 8, 8, 1, 128, 36, 0},
+        {"planes", TextureType::k3D, PixelFormat::kRGBA32Float, 16, 5, 1, 0, 2, 3, 2, 11, 6, 3, 16, 192, 1200},
+        {"blocks", TextureType::k2D, PixelFormat::kETC2_RGB8, 30, 1, 1, 0, 8, 4, 0, 22, 26, 1, 8, 56, 0},
+    };
+    for (const auto& c : kCases) {
+        TextureDesc desc;
+        desc.type = c.type;
+        desc.format = c.format;
+        desc.width = desc.height = c.side;
+        desc.depth = c.depth;
+        desc.mipLevels = c.levels;
+        desc.usage = kTextureUsageRead;
+        auto t = Texture::make(*r_.gpu, desc, &why);
+        CHECK(t != nullptr);
+        if (t == nullptr) {
+            std::printf("       %s: %s\n", c.what, why.c_str());
+            continue;
+        }
+        const FormatInfo& f = t->info();
+        const uint64_t row = uint64_t(blocksAcross(f, c.w)) * f.bytesPerPixel, rows = blocksDown(f, c.h);
+        const uint64_t last = c.offset + (c.d - 1) * c.bytesPerImage + (rows - 1) * c.bytesPerRow + row;   // the last byte there is
+        // the source holds rubbish when the copy is recorded, and what is to be copied when it runs
+        auto now = newBuffer(*r_.gpu, last, &why), from = newBuffer(*r_.gpu, last, &why), out = newBuffer(*r_.gpu, last + 64, &why);
+        CHECK(now != nullptr && from != nullptr && out != nullptr);
+        if (now == nullptr || from == nullptr || out == nullptr) return;
+        auto *in = static_cast<uint8_t*>(now->contents()), *got = static_cast<uint8_t*>(out->contents());
+        for (uint64_t i = 0; i < last; i++) in[i] = uint8_t(1 + (i * 7 + i / 251) % 200);
+        memset(from->contents(), 0xee, last);
+        memset(got, 0xaa, last + 64);
+        CommandBuffer::RowsCopy r;
+        r.buffer = from.get();
+        r.offset = c.offset, r.bytesPerRow = c.bytesPerRow, r.bytesPerImage = c.bytesPerImage;
+        r.texture = t.get();
+        r.level = c.level, r.depth = c.d;
+        r.at = render::BlitRect{c.x, c.y, c.w, c.h, c.z};
+        auto cb = r_.queue->commandBuffer();
+        CHECK(cb->copy(*now, 0, *from, 0, last));
+        CHECK(cb->copyRows(r, true));
+        r.buffer = out.get();
+        CHECK(cb->copyRows(r, false));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s: %s | %s\n", c.what, cb->error().c_str(), r_.fake->stats().lastFault.c_str());
+        // out again: the picture's bytes, and the caller's own between the rows untouched
+        uint64_t wrong = 0;
+        std::vector<uint8_t> want(last + 64, 0xaa);
+        for (uint32_t z = 0; z < c.d; z++)
+            for (uint64_t y = 0; y < rows; y++) memcpy(&want[c.offset + z * c.bytesPerImage + y * c.bytesPerRow], in + c.offset + z * c.bytesPerImage + y * c.bytesPerRow, row);
+        for (uint64_t i = 0; i < last + 64; i++) wrong += want[i] != got[i];
+        CHECK_EQ(wrong, 0u);
+        // and in the texture itself: there, and nowhere else (a new texture is zeros, which the picture has none of)
+        const auto* all = static_cast<const uint8_t*>(t->contents());
+        uint64_t set = 0;
+        for (uint64_t i = 0; i < t->buffer()->length(); i++) set += all[i] != 0;
+        CHECK_EQ(set, row * rows * c.d);
+        const uint64_t corner = t->levelAddress(c.level) - t->gpuAddress() + c.z * t->sliceBytes() + c.y / f.blockH * t->level(c.level).pitch + c.x / f.blockW * f.bytesPerPixel;
+        CHECK(memcmp(all + corner, in + c.offset, row) == 0);
+        if (wrong != 0) std::printf("       %s\n", c.what);
+        // one byte less than it takes, or a slice too far: refused, nothing recorded
+        auto bad = r_.queue->commandBuffer();
+        r.buffer = from.get();
+        r.offset++;
+        CHECK(!bad->copyRows(r, true));
+        CHECK(bad->error().find("byte buffer") != std::string::npos);
+        auto far = r_.queue->commandBuffer();
+        r.offset--;
+        r.at.slice = c.depth - c.d + 1;
+        CHECK(!far->copyRows(r, true));
+    }
+}
+
+TEST(a_block_formats_texture_is_copied_block_by_block) {
+    Rig r;
+    std::string why;
+    TextureDesc desc;
+    desc.format = PixelFormat::kASTC_6x6_LDR;
+    desc.width = desc.height = 32;   // (6 blocks a side, the last of them 2 texels wide)
+    desc.usage = kTextureUsageRead;
+    auto a = Texture::make(*r.gpu, desc, &why), b = Texture::make(*r.gpu, desc, &why);
+    CHECK(a != nullptr && b != nullptr);
+    if (a == nullptr || b == nullptr) return;
+    std::vector<uint8_t> in(6 * 6 * 16), out(6 * 6 * 16);
+    for (size_t i = 0; i < in.size(); i++) in[i] = uint8_t(1 + i * 7 % 200);
+    CHECK(a->replace(0, 0, 0, 32, 32, in.data(), 96, &why));
+    auto cb = r.queue->commandBuffer();
+    using R = render::BlitRect;
+    CHECK(cb->blit(*a, 0, R{6, 12, 26, 12}, *b, 0, R{6, 0, 26, 12}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK(b->read(0, 0, 0, 32, 32, out.data(), 96, &why));
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < 6 * 6 * 16; i++) wrong += out[i] != (i / 96 < 2 && i % 96 >= 16 ? in[i + 2 * 96] : 0);
+    CHECK_EQ(wrong, 0u);
+    // blocks whole, or none
+    auto bad = r.queue->commandBuffer();
+    CHECK(!bad->blit(*a, 0, R{3, 0, 6, 6}, *b, 0, R{0, 0, 6, 6}, false));
+    CHECK(bad->error().find("whole 6 x 6 blocks") != std::string::npos);
 }
 
 // RGB10A2Unorm, Resident Evil 4's main colour target: FMT 10_10_10_2_UNORM to the TP and 10_10_10_2_UNORM_DEST to the
@@ -5224,7 +6397,7 @@ TEST(a_depth_slice_past_the_layers_is_refused) {
     pass.depthSlice = 1;
     Encoded e(r, flatProgram(), pass, wholeDraw());
     CHECK(!e.ok);
-    expectRefusal(e.error, "depth slice 1 of a depth texture of 1 layer(s)");
+    expectRefusal(e.error, "the depth attachment: slice 1 of a texture of 1");
 }
 
 // A surface's texture viewed whole in another colour format of as many bytes a pixel (mediaserverd's MPS reads an
@@ -5347,15 +6520,18 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
         CHECK(render::gmemPlan(a, &p, nullptr));
         CHECK(p.cols == 2 && p.rows == 12 && p.binW == 576 && p.binH == 208);
     }
-    // what stays in sysmem: a second colour attachment of another size, an integer target
+    // a texture larger than the window: the bins cover the window; what stays in sysmem: an integer target
     {
-        auto t = target(r), u = target(r, 32, 32);
+        auto t = target(r, 896, 1856), u = target(r, 32, 32);
         RenderPass a;
         a.color0 = t.get();
-        a.more[0].texture = u.get();
+        a.width = 837, a.height = 1797;
         render::GmemPlan p;
         std::string why;
-        CHECK(!render::gmemPlan(a, &p, &why) && !why.empty());
+        CHECK(render::gmemPlan(a, &p, &why));
+        CHECK(p.cols * p.binW >= 837 && (p.cols - 1) * p.binW < 837 && p.rows * p.binH >= 1797 && (p.rows - 1) * p.binH < 1797);
+        a.more[0].texture = u.get();
+        CHECK(render::gmemPlan(a, &p, &why) && p.cols == 1 && p.rows == 1);
         auto i = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR32Uint);
         RenderPass b;
         b.color0 = i.get();
@@ -5401,6 +6577,37 @@ TEST(a_pass_in_gmem_loads_and_stores_every_tile_in_place) {
 
 // the twin of the test above: the same pass without its loads (gmemLoad off) stores the 0xcd GMEM held, every pixel
 // wrong -- so the coordinates surviving above is the loads' doing, not the model leaving memory alone
+// A pass narrower than its texture (renderTargetWidth), in tiles: what its draws leave is what they leave in sysmem, and
+// past its edge the texture keeps its pixels, whether they were loaded or not cared for; a Clear reaches the granule's edge
+// (16 columns, 4 rows) and no farther, as an M1's reaches its tile's
+TEST(a_pass_narrower_than_its_texture_in_tiles_keeps_what_is_past_its_edge) {
+    for (const LoadAction load : {LoadAction::kLoad, LoadAction::kDontCare, LoadAction::kClear}) {
+        Rig r;
+        auto t = target(r, 100, 60, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        fillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = load;
+        a.width = 37, a.height = 21;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 37, 21), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        const uint32_t w = load == LoadAction::kClear ? 48 : 37, h = load == LoadAction::kClear ? 24 : 21;
+        uint32_t wrong = 0;
+        for (uint32_t y = 0; y < 60; y++) {
+            for (uint32_t x = 0; x < 100; x++) {
+                const uint32_t v = y << 16 | x;
+                if (x >= w || y >= h) wrong += std::memcmp(static_cast<const uint8_t*>(t->contents()) + y * t->bytesPerRow() + x * 4, &v, 4) != 0;
+            }
+        }
+        CHECK_EQ(wrong, 0u);
+    }
+}
+
 TEST(a_gmem_store_without_its_load_shows) {
     Rig r;
     auto t = target(r, 100, 37, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
@@ -5444,10 +6651,69 @@ TEST(a_draw_gmem_cannot_replay_sends_the_pass_to_sysmem) {
     CHECK_EQ(coordsWrong(*t), 0u);
 }
 
+// A GMEM pass of so many draws that their words, called once a tile as an IB2, are more than one CP_INDIRECT_BUFFER
+// counts (IB_SIZE: 20 bits, 0xfffff words): 48 000 draws of one program, some 23 words each once deduplicated. As one
+// IB2 the command processor ran the size modulo 2^20 -- the draws past it never, or a packet cut in two read on (the fake
+// faults such an IB); as IB2s of whole packets every draw runs in the tile. The control: the pass is the one tile.
+TEST(a_gmem_pass_of_more_draw_words_than_one_ib2_counts_runs_every_draw) {
+    Rig r;
+    auto t = target(r);
+    RenderPass a;
+    a.color0 = t.get();
+    constexpr uint32_t kDraws = 48000;
+    const uint32_t before = r.fake->stats().draws;
+    auto cb = r.queue->commandBuffer();
+    bool recorded = true;
+    for (uint32_t i = 0; i < kDraws; i++) recorded = cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}) && recorded;
+    CHECK(recorded);
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK(cb->counts().gmemPasses == 1 && s.tiles == 1);
+    CHECK_EQ(s.draws - before, kDraws);
+}
+
+// The same split with a store action of DontCare (a memoryless attachment's, CoreAnimation's path mask): the pass goes
+// on in sysmem over what the tile wrote, so the tile stores it all the same; a DontCare pass that is not split stores
+// nothing (the twin: the store is the split's doing)
+TEST(a_gmem_pass_split_by_a_draw_stores_what_dontcare_would_drop) {
+    for (int split = 0; split < 2; split++) {
+        Rig r;
+        auto t = target(r);
+        fillCoords(*t);
+        std::string why;
+        auto vis = newBuffer(*r.gpu, 64, &why);
+        RenderPass a;
+        a.color0 = t.get();
+        a.store = StoreAction::kDontCare;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
+        Draw d = wholeDraw();
+        if (split) {
+            d.visibilityMode = 1;
+            d.visibility = vis.get();
+        }
+        CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().passes, split ? 2u : 1u);
+        CHECK_EQ(s.tileStores, split ? 1u : 0u);
+    }
+}
+
 // CoreAnimation's main pass: two screen-sized attachments, the second with DontCare as its load. GMEM below the colour
 // cache is shared out between them by bytes a pixel, so the tiles are half as tall as one attachment's. tri_mrt writes
 // both: each tile loads and stores both, and both come back as they were (the fake draws nothing; a bin overlapping
-// the other's would scramble one of them). tri_flat writes the first alone: the second is neither loaded nor stored.
+// the other's would scramble one of them). tri_flat writes the first alone: the second is neither loaded nor stored,
+// and has no bin, the first's taking all of GMEM -- bins 208 rows tall, 24 tiles instead of 52 (metal_gmem_off 8192:
+// the 52 as before).
 TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
     const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
     for (int both = 0; both < 2; both++) {
@@ -5474,10 +6740,280 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
         CHECK_EQ(cb->counts().gmemPasses, 1u);
         const uint32_t per = both ? 2 : 1;
-        CHECK(s.tiles == p.tiles() && s.tileLoads == per * p.tiles() && s.tileStores == per * p.tiles());
+        const uint32_t tiles = both ? p.tiles() : 24u;
+        CHECK_EQ(p.tiles(), 52u);
+        CHECK(s.tiles == tiles && s.tileLoads == per * tiles && s.tileStores == per * tiles);
         CHECK_EQ(coordsWrong(*t), 0u);
         CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
     }
+}
+
+// the share of GMEM by the attachments touched: the bases stay, an untouched one's share goes to the touched one before
+// it, a touched one after an untouched one keeps its own
+TEST(gmem_goes_to_the_attachments_the_tiles_touch) {
+    render::GmemPlan p;
+    // (gmemPlan's shares of CoreAnimation's main pass: BGRA8, RGBA16Float and the R32Float mask, 4 + 8 + 4 bytes)
+    const uint32_t top = a6xx::kGmemCcuColorOffset & ~0x3fffu;
+    p.bpp[0] = 4, p.bpp[1] = 8, p.bpp[2] = 4;
+    p.base[0] = 0, p.base[1] = (top / 4) & ~0x3fffu, p.base[2] = (top / 4 * 3) & ~0x3fffu;
+    p.room[0] = p.base[1], p.room[1] = p.base[2] - p.base[1], p.room[2] = top - p.base[2];
+    render::GmemPlan q = p;
+    CHECK(!render::gmemShare(&q, 7));
+    CHECK(q.room[0] == p.room[0] && q.room[1] == p.room[1] && q.room[2] == p.room[2]);
+    q = p;
+    CHECK(render::gmemShare(&q, 1));
+    CHECK(q.room[0] == top && q.bpp[1] == 0 && q.bpp[2] == 0);
+    q = p;
+    CHECK(render::gmemShare(&q, 3));
+    CHECK(q.room[0] == p.base[1] && q.room[1] == top - p.base[1] && q.bpp[2] == 0);
+    q = p;
+    CHECK(render::gmemShare(&q, 5));
+    CHECK(q.room[0] == p.base[2] && q.bpp[1] == 0 && q.room[2] == top - p.base[2]);
+    // the bins of a plan given to attachment 0 alone: as tall as its room holds at the plan's width
+    q = p;
+    q.binW = 832;
+    render::gmemShare(&q, 1);
+    const uint32_t area[4] = {0, 0, 827, 1791};
+    CHECK(render::gmemTiles(&q, area));
+    CHECK_EQ(q.rows, 13u);   // (144 rows of 832 pixels in 480 KiB; 56 bins when attachment 0 had its quarter)
+    CHECK(q.rows * q.binH >= 1792 && q.binH * 832 * 4 <= top);
+}
+
+// GMEM shared among the attachments a pass's like touched (gmemPlan's LIKELY, tile_choice::share). The bases
+// are fixed as a pass opens, so CoreAnimation's main pass -- the screen, an RGBA16Float one and the R32Float path mask,
+// drawn into the first two -- had the quarter of GMEM the three-way share gave the first: 56 bins of 32 rows on the
+// phone (828 x 1792) where 38 of 48 do. Its like's last frames say which it draws into. A draw into one the like did
+// not touch ends the pass there (it has no bin) and the next pass goes on, everything kept: the fake draws nothing,
+// so each target comes back as its coordinates only if every tile loaded and stored the right rows in its own bin.
+TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
+    Rig r;
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    const Program flat = flatProgram();
+    // the phone's main pass, planned: 56 bins among all three, 38 among the two drawn into
+    {
+        auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto u = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        auto w = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR32Float);
+        RenderPass a;
+        a.color0 = t.get();
+        a.more[0].texture = u.get();
+        a.more[1].texture = w.get();
+        const uint32_t whole[4] = {0, 0, 827, 1791};
+        render::GmemPlan all, two;
+        CHECK(render::gmemPlan(a, &all, nullptr) && render::gmemPlan(a, &two, nullptr, 3));
+        CHECK(all.unplanned == 0 && two.unplanned == 4);
+        render::gmemShare(&all, 3);
+        render::gmemShare(&two, 3);
+        CHECK(render::gmemTiles(&all, whole) && render::gmemTiles(&two, whole));
+        CHECK(all.tiles() == 56 && all.binH == 32);
+        CHECK(two.tiles() == 38 && two.binH == 48);
+        CHECK(two.room[0] >= two.binW * two.binH * 4 && two.room[1] >= two.binW * two.binH * 8 && two.base[0] + two.room[0] <= two.base[1]);
+    }
+    auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto u = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+    auto w = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR32Float);
+    fillCoords(*t);
+    fillCoords(*u, 0x80000000u);
+    fillCoords(*w, 0x40000000u);
+    RenderPass a;
+    a.color0 = t.get();
+    a.more[0].texture = u.get();
+    a.more[0].load = LoadAction::kLoad;
+    a.more[1].texture = w.get();
+    a.more[1].load = LoadAction::kLoad;
+    uint32_t tilesBefore = 0;
+    auto frame = [&](std::initializer_list<const Program*> draws, uint32_t gmemOff) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(1);   // (as the plug-in's 56: a pass's like known by its kind and place)
+        cb->setGmemOff(gmemOff);
+        for (const Program* p : draws) CHECK(cb->draw(*p, a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+        const uint32_t tiles = s.tiles - tilesBefore;
+        tilesBefore = s.tiles;
+        return std::make_pair(cb->counts(), tiles);
+    };
+    // the first time, no like: shared among all three (102 bins of 48 rows); then among the two it drew into (78 of 64)
+    auto [c1, tiles1] = frame({&mrt, &mrt}, 0);
+    auto [c2, tiles2] = frame({&mrt, &mrt}, 0);
+    CHECK(c1.gmemPasses == 1 && c2.gmemPasses == 1 && c2.passes == 1);
+    CHECK_EQ(tiles1, 102u);
+    CHECK_EQ(tiles2, 78u);
+    // ...as before with metal_gmem_off 65536
+    auto [c3, tiles3] = frame({&mrt, &mrt}, CommandBuffer::kGmemNoLikely);
+    CHECK_EQ(tiles3, 102u);
+    // a like that drew into the screen alone for a while (kLikelyTimes), then a draw into the second: the pass ends at it
+    for (uint32_t i = 0; i < tile_choice::kLikelyTimes; i++) frame({&flat, &flat}, 0);
+    auto [c4, tiles4] = frame({&flat, &mrt, &mrt}, 0);
+    CHECK_EQ(c4.passes, 2u);
+    CHECK_EQ(c4.gmemPasses, 2u);
+    // ...and its like's next time has a bin for it: one pass
+    auto [c5, tiles5] = frame({&flat, &mrt, &mrt}, 0);
+    CHECK_EQ(c5.passes, 1u);
+    CHECK_EQ(tiles5, 78u);
+    CHECK_EQ(coordsWrong(*t), 0u);
+    CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
+    CHECK_EQ(coordsWrong(*w, 0x40000000u), 0u);
+    (void)tiles4;
+}
+
+// ...and none for an attachment written for nothing: stored by nothing (DontCare) and never read by its like
+// (GmemPlan::dead). CoreAnimation's main pass writes its path renderer's colour into an RGBA16Float attachment it then
+// throws away; its bin made the phone's screen 38 bins where the screen alone takes some 20. Its like's first frame
+// shares GMEM among all (no history), the second among the two drawn into, the third among the screen alone -- the
+// second's writes dropped (no register for the slot) and the screen still right in every bin.
+TEST(an_attachment_written_for_nothing_has_no_bin) {
+    Rig r;
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto u = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+    auto w = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kR32Float);
+    fillCoords(*t);
+    RenderPass a;
+    a.color0 = t.get();
+    a.more[0].texture = u.get();
+    a.more[0].load = LoadAction::kDontCare;
+    a.more[0].store = StoreAction::kDontCare;
+    a.more[1].texture = w.get();
+    a.more[1].load = LoadAction::kDontCare;
+    a.more[1].store = StoreAction::kDontCare;
+    uint32_t tilesBefore = 0;
+    auto frame = [&](uint32_t gmemOff) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(1);
+        cb->setGmemOff(gmemOff);
+        for (int i = 0; i < 2; i++) CHECK(cb->draw(mrt, a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+        const uint32_t tiles = s.tiles - tilesBefore;
+        tilesBefore = s.tiles;
+        return std::make_pair(cb->counts(), tiles);
+    };
+    auto [c1, tiles1] = frame(CommandBuffer::kGmemKeepDead);
+    auto [c2, tiles2] = frame(CommandBuffer::kGmemKeepDead);
+    auto [c3, tiles3] = frame(0);
+    auto [c4, tiles4] = frame(0);
+    CHECK_EQ(tiles1, 102u);
+    CHECK_EQ(tiles2, 78u);
+    CHECK(c3.gmemPasses == 1 && c3.passes == 1 && c4.passes == 1);
+    CHECK(tiles3 < tiles2 && tiles3 * 2 < tiles2 + 8);
+    CHECK_EQ(tiles4, tiles3);
+    CHECK_EQ(coordsWrong(*t), 0u);
+    // (kept as before: the second's bin again)
+    auto [c5, tiles5] = frame(CommandBuffer::kGmemKeepDead);
+    CHECK_EQ(tiles5, 78u);
+    (void)c1;
+    (void)c2;
+    (void)c5;
+}
+
+// ...and one that is read, but for its own next value alone (ownFetch), is written for nothing all the same: CoreAnimation's
+// layers blend into their second screen in the shader. A draw of tri_fb_cross reads it for the first: its pass ends the
+// tiles there, and from then on the attachment has its bin again. A stage compiled before anyone looked is taken to
+// read it for more.
+TEST(an_attachment_read_for_itself_alone_has_no_bin) {
+    Program own{kernels::tri_flat_vs_air, kernels::tri_fb_own_fs_air, Linkage{}, "tri_fb_own"};
+    const Program old = own;
+    const Program cross{kernels::tri_flat_vs_air, kernels::tri_fb_cross_fs_air, Linkage{}, "tri_fb_cross"};
+    for (KernelTexture& t : own.fs.k.textures) {
+        if (t.fbTarget != 0) t.level = 1;
+    }
+    CHECK(render::fetches(own.fs, 0) && render::fetches(own.fs, 1) && !render::fetches(own.fs, 2));
+    CHECK(render::fetches(old.fs, 2) && render::fetches(cross.fs, 2));
+    for (const Program* p : {static_cast<const Program*>(&own), &old}) {
+        Rig r;
+        auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto u = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        fillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        a.more[0].texture = u.get();
+        a.more[0].load = LoadAction::kDontCare;
+        a.more[0].store = StoreAction::kDontCare;
+        uint32_t tilesBefore = 0;
+        auto frame = [&](std::initializer_list<const Program*> draws) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(1);
+            cb->setProfile(true);
+            for (const Program* d : draws) CHECK(cb->draw(*d, a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            const auto s = r.fake->stats();
+            CHECK_EQ(s.faults, 0u);
+            if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+            const uint32_t tiles = s.tiles - tilesBefore;
+            tilesBefore = s.tiles;
+            struct { uint32_t tiles, passes, barriers; } seen{tiles, uint32_t(cb->counts().passes), cb->passTimes().empty() ? ~0u : cb->passTimes()[0].barriers};
+            return seen;
+        };
+        const auto first = frame({p, p});
+        const auto second = frame({p, p});
+        CHECK_EQ(first.barriers, 1u);
+        CHECK_EQ(coordsWrong(*t), 0u);
+        if (p == &old) {
+            CHECK_EQ(second.tiles, first.tiles);
+            CHECK_EQ(second.barriers, 1u);
+            continue;
+        }
+        CHECK(second.tiles * 2 < first.tiles);
+        CHECK_EQ(second.barriers, 0u);
+        CHECK_EQ(second.passes, 1u);
+        CHECK_EQ(frame({p, &cross}).passes, 2u);      // (the tiles without it end before the draw that needs it)
+        const auto after = frame({p, &cross});
+        CHECK_EQ(after.passes, 1u);
+        CHECK_EQ(after.tiles, first.tiles);
+    }
+}
+
+// ...but not a pass with a depth: the depth lives in the bins alone, and a draw its narrowed plan has no bin for would end
+// the tiles there and lose it -- the pass going on loads the depth from memory that never had it (Settings' icon in
+// iconservicesagent, RenderBox's pass with a cleared depth, drawn without its background, 28.11). Its like drew into the
+// screen alone for a while; a draw into the second attachment then stays in the same pass.
+TEST(a_pass_with_a_depth_has_gmem_for_every_attachment_whatever_its_like_touched) {
+    Rig r;
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+    const Program flat = flatProgram();
+    auto t = target(r, 192, 160, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+    auto u = target(r, 192, 160, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+    auto d = depthTarget(r, 192, 160);
+    RenderPass first;
+    first.color0 = t.get();
+    first.more[0].texture = u.get();
+    first.depth = d.get();
+    first.depthLoad = LoadAction::kClear;
+    first.depthStore = StoreAction::kDontCare;
+    first.clearDepth = 1.0;
+    RenderPass rest = first;   // (the plug-in's clears spent after the first draw: hm_spend_clears)
+    rest.load = LoadAction::kLoad;
+    rest.more[0].load = LoadAction::kLoad;
+    rest.depthLoad = LoadAction::kLoad;
+    auto frame = [&](std::initializer_list<const Program*> draws) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(1);
+        bool firstDraw = true;
+        for (const Program* p : draws) {
+            CHECK(cb->draw(*p, firstDraw ? first : rest, wholeDraw(3, 192, 160), Bindings{}, Bindings{}));
+            firstDraw = false;
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        return cb->counts();
+    };
+    for (uint32_t i = 0; i < tile_choice::kLikelyTimes; i++) frame({&flat, &flat});
+    const auto c = frame({&flat, &mrt, &mrt});
+    CHECK_EQ(c.passes, 1u);
+    CHECK_EQ(c.gmemPasses, 1u);
 }
 
 // A pass whose draws touch a corner is tiled over that corner alone: tri_flat at a 100 x 50 viewport at (300, 1000)
@@ -5538,6 +7074,59 @@ TEST(a_fetch_in_a_corner_reads_bins_of_the_width_its_descriptor_has) {
 // GMEM or sysmem by what such passes cost: untried sysmem first, then GMEM, then the cheaper, the other again every
 // sixteenth pass -- every sixty-fourth when it is dearer by half. And a command buffer's completion feeds its passes'
 // times in: after one sysmem pass into a target, the same pass of the next buffer is tried in GMEM.
+// What is noted of the kinds of passes is by the target's size, which an animation changes every frame: an hour of it was
+// some 200 000 kinds, kept until the window server ended
+TEST(what_is_known_of_passes_does_not_grow_without_end) {
+    Rig r;
+    for (uint64_t kind = 1; kind <= 3 * CommandQueue::kMostKinds; kind++) {
+        r.queue->noteDraws(kind, 0, 7), r.queue->noteTouched(kind, 0, 1, 1), r.queue->tuned(kind, false, 10);
+        CHECK_EQ(r.queue->lastDraws(kind, 0), 7u);       // (the one drawn now is always known)
+        CHECK_EQ(tile_choice::likely(r.queue->touched(kind, 0)), 1u);
+    }
+    CHECK(r.queue->kindsKnown() <= CommandQueue::kMostKinds);
+    CHECK_EQ(r.queue->touched(1, 0).times, 0u);          // (one forgotten is one never seen)
+}
+
+// What a pass's like cost beyond its draws (CommandQueue::likeVerdict): nothing said until it has been timed in sysmem a
+// few times; a heavy one (kHeavyUs) never tried in tiles is tried there, now and then until timed; then tiles while
+// they are the cheaper by some margin, the dearer mode again every kRetryEvery-th time; a light one is left to its draws.
+TEST(a_pass_heavy_in_sysmem_for_few_draws_is_tried_in_tiles_and_kept_there_if_cheaper) {
+    Rig r;
+    const uint64_t heavy = 0x1001, light = 0x2001;
+    CHECK(!r.queue->likeVerdict(heavy));   // nothing known
+    for (int i = 0; i < 4; i++) r.queue->tuned(heavy, false, 8000);
+    for (int i = 0; i < 4; i++) r.queue->tuned(light, false, 300);
+    uint32_t tries = 0, lightTries = 0;
+    for (int i = 0; i < 32; i++) tries += r.queue->likeVerdict(heavy), lightTries += r.queue->likeVerdict(light);
+    CHECK_EQ(tries, 4u);       // tried in tiles every eighth time until a time comes back
+    CHECK_EQ(lightTries, 0u);  // a light pass: its draws decide
+    r.queue->tuned(heavy, true, 2500);
+    uint32_t tiles = 0;
+    for (uint32_t i = 0; i < tile_choice::kRetryEvery; i++) tiles += r.queue->likeVerdict(heavy);
+    CHECK_EQ(tiles, tile_choice::kRetryEvery - 1);   // tiles, sysmem again once in kRetryEvery
+    for (int i = 0; i < 8; i++) r.queue->tuned(heavy, true, 12000);   // (tiles grew dear: their average follows)
+    tiles = 0;
+    for (uint32_t i = 0; i < tile_choice::kRetryEvery; i++) tiles += r.queue->likeVerdict(heavy);
+    CHECK_EQ(tiles, 1u);       // sysmem by the draws, tiles again once in kRetryEvery
+}
+
+// ...and an odd time in tiles, far above its like's in sysmem, keeps it out of tiles only until a time of the floor comes
+// back: one under half the average takes its place (the wallpaper's pass, 173 ms its one time in tiles against 10.5 in
+// sysmem)
+TEST(an_odd_dear_time_in_tiles_is_forgotten_at_the_next_cheap_one) {
+    Rig r;
+    const uint64_t key = 0x3001;
+    for (int i = 0; i < 4; i++) r.queue->tuned(key, false, 10500);
+    r.queue->tuned(key, true, 173000);
+    uint32_t tiles = 0;
+    for (uint32_t i = 0; i < tile_choice::kRetryEvery; i++) tiles += r.queue->likeVerdict(key);
+    CHECK_EQ(tiles, 1u);       // sysmem, tiles again once in kRetryEvery
+    r.queue->tuned(key, true, 3000);
+    tiles = 0;
+    for (uint32_t i = 0; i < tile_choice::kRetryEvery; i++) tiles += r.queue->likeVerdict(key);
+    CHECK_EQ(tiles, tile_choice::kRetryEvery - 1);   // tiles from the one cheap time on
+}
+
 TEST(the_queue_picks_gmem_or_sysmem_by_what_each_cost_a_target) {
     Rig r;
     CHECK(!r.queue->preferGmem(1));   // nothing known: sysmem tried
@@ -5580,17 +7169,21 @@ TEST(the_queue_picks_gmem_or_sysmem_by_what_each_cost_a_target) {
 
 // GMEM for a pass of enough draws, decided at its end: the pass is recorded both ways and the words of one go to the
 // stream -- 1 draw and 3 draws under a minimum of 2, and 2 fetching draws (whose sysmem side has a table of its own: the
-// fetch reads memory there); and a pass in which a draw a tile cannot replay comes (a visibility count) goes on in
-// sysmem whole, its draws not split off into a pass of their own
+// fetch reads memory there), and 1 fetching draw, which weighs 9 (gmemWeight) unless the weighting is off; and a pass in
+// which a draw a tile cannot replay comes (a visibility count) goes on in sysmem whole, its draws not split off into a
+// pass of their own
 TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     Rig r;
     auto t = target(r);
     RenderPass a;
     a.color0 = t.get();
     const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
-    for (const auto& [draws, fetch, want] : {std::tuple<int, bool, uint32_t>{1, false, 0}, {3, false, 1}, {1, false, 0}, {2, true, 1}, {1, true, 0}}) {
+    for (const auto& [draws, fetch, want, weighted] :
+         {std::tuple<int, bool, uint32_t, bool>{1, false, 0, true}, {3, false, 1, true}, {1, false, 0, true}, {2, true, 1, true}, {1, true, 1, true},
+          {1, true, 0, false}}) {
         auto cb = r.queue->commandBuffer();
         cb->setGmemMinDraws(2);
+        cb->setGmemOff(CommandBuffer::kGmemAlwaysDual | (weighted ? 0u : CommandBuffer::kGmemFetchWeight));
         for (int i = 0; i < draws; i++) CHECK(cb->draw(fetch ? fb : flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
         cb->commit();
         cb->waitUntilCompleted();
@@ -5603,6 +7196,7 @@ TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     auto vis = newBuffer(*r.gpu, 64, &why);
     auto cb = r.queue->commandBuffer();
     cb->setGmemMinDraws(2);
+    cb->setGmemOff(CommandBuffer::kGmemAlwaysDual);   // (both ways, decided at the end: what this is about)
     CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
     Draw d = wholeDraw();
     d.visibilityMode = 1;
@@ -5616,6 +7210,32 @@ TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     CHECK(cb->counts().gmemPasses == 0 && cb->counts().passes == 1);
 }
 
+// A pass's fetching draws weigh 9 against the bar (gmemWeight): CoreAnimation's path pass with path_blit cut to its mask,
+// 47 draws of which 12 fetch, is GMEM under the phone's bar of 56 -- 35 plain draws are not, and nor are the 47 with the
+// weighting off (metal_gmem_off=512)
+TEST(a_pass_of_fetching_draws_weighs_more_toward_gmem) {
+    Rig r;
+    auto t = target(r);
+    RenderPass a;
+    a.color0 = t.get();
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    // (and one fetch among few draws is enough: the path renderer's passes of a handful of draws, 293 ms in sysmem)
+    for (const auto& [plain, fetching, off, want] :
+         {std::tuple<int, int, bool, uint32_t>{35, 12, false, 1}, {35, 0, false, 0}, {35, 12, true, 0}, {7, 2, false, 1}, {7, 2, true, 0}, {9, 0, false, 0}}) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(56);
+        cb->setGmemOff(CommandBuffer::kGmemAlwaysDual | (off ? CommandBuffer::kGmemFetchWeight : 0u));
+        // (the plain ones first: the fake keeps tri_fb's constant load for the stage after it, and a plain program's
+        // constlen of 0 after it reads as a load past the stage's constants there)
+        for (int i = 0; i < plain + fetching; i++) CHECK(cb->draw(i >= plain ? fb : flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().gmemPasses, want);
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // A pass whose like has had few draws lately (under half the bar) is recorded for sysmem only: a pass of 10 draws after
 // one of 1 stays in sysmem though 10 clears a bar of 8, saying why; the next like it, after 10, is GMEM again, and so is
 // one after a light one that followed a heavy one (the peak, not the last time, decides)
@@ -5627,14 +7247,64 @@ TEST(a_pass_whose_like_was_light_is_recorded_for_sysmem_alone) {
     for (const auto& [draws, want, light] : {std::tuple<int, uint32_t, bool>{1, 0, false}, {10, 0, true}, {10, 1, false}, {1, 0, false}, {10, 1, false}}) {
         auto cb = r.queue->commandBuffer();
         cb->setGmemMinDraws(8);
+        cb->setGmemOff(CommandBuffer::kGmemAlwaysDual);   // (both ways, decided at the end: what this is about)
         for (int i = 0; i < draws; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
-        CHECK_EQ(cb->gmemRefusal().find("draws at most lately") != std::string::npos, light);
+        CHECK_EQ(cb->gmemRefusal().find("at most lately") != std::string::npos, light);
         cb->commit();
         cb->waitUntilCompleted();
         CHECK(cb->status() == CommandBuffer::kCompleted);
         CHECK_EQ(cb->counts().gmemPasses, want);
     }
     CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// A pass whose like cleared the bar last time is recorded for tiles alone, its head straight onto the stream (a pass
+// recorded both ways keeps both off the stream until it closes): with a bar of 8, the second pass of 10 draws is, and so
+// is a light one after it (3 draws, drawn in tiles this once); the next one, after that light one, is recorded both ways
+// again and closes in sysmem. With metal_gmem_off=32768 every one is recorded both ways, as before.
+TEST(a_pass_whose_like_was_heavy_is_recorded_for_tiles_alone) {
+    // a large target's: a like of 3 draws that grows to 22 is in tiles the first time it does, and light again in sysmem; and
+    // 56 bins (as three attachments' plan has) are no reason against them
+    {
+        Rig r;
+        auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto u = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        auto v = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get(), a.more[0].texture = u.get(), a.more[1].texture = v.get();
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(a, &p, nullptr) && p.tiles() > 38 && p.tiles() <= 64);
+        for (const auto& [draws, want] : {std::pair<int, uint32_t>{3, 0}, {3, 0}, {22, 1}, {22, 1}, {3, 1}, {3, 0}}) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(32);
+            for (int i = 0; i < draws; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 828, 1792), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, want);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+    for (const bool off : {false, true}) {
+        Rig r;
+        auto t = target(r);
+        RenderPass a;
+        a.color0 = t.get();
+        for (const auto& [draws, straight, want] :
+             {std::tuple<int, bool, uint32_t>{10, false, 1}, {10, true, 1}, {3, true, 1}, {3, false, 0}}) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(8);
+            if (off) cb->setGmemOff(CommandBuffer::kGmemAlwaysDual);
+            CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
+            CHECK_EQ(cb->streamWords() != 0, straight && !off);
+            for (int i = 1; i < draws; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, off && draws < 8 ? 0u : want);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
 }
 
 // A DontCare attachment is not loaded when the granules past its edge stay in its rows: 100 x 36 (the right edge in the
@@ -5658,10 +7328,11 @@ TEST(a_dontcare_attachment_is_loaded_only_when_the_granules_pass_its_last_row) {
 
 // A Clear in a GMEM pass is done in each tile by the event blit (RB_BLIT_CLEAR_COLOR, packed RGBA as the base format)
 // rather than by the 2D engine into memory and loaded back. What the tiles store must be what the fill writes: the
-// same bytes for BGRA8 (whose swap the store puts back), sRGB RGBA8 and RGBA16Float. A format gmemClearWords does not
-// pack (R32Float) is filled as before and loaded.
+// same bytes for every format of four or eight bytes, BGRA8 and BGR10A2 among them (whose swap the store puts back).
 TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
-    for (const PixelFormat f : {PixelFormat::kBGRA8Unorm, PixelFormat::kRGBA8UnormSrgb, PixelFormat::kRGBA16Float, PixelFormat::kR32Float}) {
+    using P = PixelFormat;
+    for (const PixelFormat f : {P::kBGRA8Unorm, P::kRGBA8UnormSrgb, P::kRGBA8Snorm, P::kRGB10A2Unorm, P::kBGR10A2Unorm, P::kRG11B10Float, P::kRG16Float,
+                                P::kRG16Unorm, P::kRG16Snorm, P::kR32Float, P::kRGBA16Float, P::kRGBA16Unorm, P::kRGBA16Snorm, P::kRG32Float}) {
         std::vector<uint8_t> got[2];
         uint32_t clears = 0, fills = 0;
         for (int gm = 0; gm < 2; gm++) {
@@ -5686,9 +7357,9 @@ TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
             if (gm) clears = r.fake->stats().tileClears, fills = r.fake->stats().fills;
         }
         CHECK(got[0] == got[1]);
-        const bool packed = f != PixelFormat::kR32Float;
-        CHECK_EQ(clears, packed ? 1u : 0u);
-        CHECK_EQ(fills, packed ? 0u : 1u);
+        if (got[0] != got[1]) std::printf("       %s: %02x%02x%02x%02x and %02x%02x%02x%02x\n", formatInfo(f)->name, got[0][3], got[0][2], got[0][1], got[0][0], got[1][3], got[1][2], got[1][1], got[1][0]);
+        CHECK_EQ(clears, 1u);
+        CHECK_EQ(fills, 0u);
     }
 }
 
@@ -5727,6 +7398,254 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
         c2->waitUntilCompleted();
         CHECK(r.fake->stats().faults > s.faults);
     }
+}
+
+// Turnip's conditional loads and stores: in a binned pass a tile that no primitive reaches (its bit of VSC_STATE clear
+// after the binning pass) neither loads nor stores, its memory being what its bin would hold. The fake leaves what it
+// is told in VSC_STATE: every bin, as before -- every tile loads and stores; none -- every load and store left out and
+// the target as it was. A pass that clears stores its tiles whatever the bins say (a Clear is no primitive), and
+// kGmemUncondLoadStore loads and stores them all as before.
+TEST(a_binned_pass_leaves_out_the_loads_and_stores_of_tiles_no_primitive_reaches) {
+    for (int k = 0; k < 4; k++) {   // 0: every bin reached, 1: none, 2: none but the pass clears, 3: none under kGmemUncondLoadStore
+        Rig r;
+        auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        fillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        if (k == 2) {
+            a.load = LoadAction::kClear;
+            for (int c = 0; c < 4; c++) a.clearColor[c] = 0.5;
+        }
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(a, &p, nullptr));
+        render::Options o;
+        o.gmemBinning = true;
+        r.fake->setVscVisible(k == 0 ? ~0u : 0u);
+        auto cb = r.queue->commandBuffer();
+        if (k == 3) cb->setGmemOff(CommandBuffer::kGmemUncondLoadStore);
+        // (one draw where the pass clears: a draw of a pass that clears does not join the one before, which cleared too)
+        for (int i = 0; i < (k == 2 ? 1 : 3); i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+        CHECK_EQ(cb->counts().binnedPasses, 1u);
+        CHECK_EQ(s.tiles, p.tiles());
+        if (k == 0 || k == 3) {
+            // every tile loaded and stored: the target back as it was through GMEM
+            CHECK_EQ(s.tileLoads, p.tiles());
+            CHECK_EQ(s.tileStores, p.tiles());
+            CHECK_EQ(s.condSkipped, 0u);
+            CHECK_EQ(coordsWrong(*t), 0u);
+        } else if (k == 1) {
+            // none: the memory never touched (the fake's GMEM holds 0xcd, which a store would have put there)
+            CHECK_EQ(s.tileLoads, 0u);
+            CHECK_EQ(s.tileStores, 0u);
+            CHECK_EQ(s.condSkipped, 3 * p.tiles());   // (the load, the draws, the store)
+            CHECK_EQ(coordsWrong(*t), 0u);
+        } else {
+            // cleared in the tiles: nothing loaded, every tile stored all the same (only the draws, which reach none, skipped)
+            CHECK_EQ(s.tileLoads, 0u);
+            CHECK_EQ(s.tileStores, p.tiles());
+            CHECK_EQ(s.condSkipped, p.tiles());
+        }
+    }
+}
+
+// A pipe tells 32 tiles apart: a grid that needs more in one is drawn without binning, and one that just fits is binned with
+// every tile's number within the field
+TEST(a_grid_too_fine_for_the_pipes_is_not_binned) {
+    using tile_packets::Tiles;
+    for (const uint32_t rows : {32u, 40u, 200u}) {
+        const tile_packets::Body body{0x1000, 4, 0};
+        Tiles t;
+        t.bodies = {&body, 1}, t.vsc = 0x100000, t.table = 0x2000, t.binW = 64, t.binH = 16, t.cols = 16, t.rows = rows;
+        pm4::Stream s;
+        tile_packets::write(s, t);
+        uint32_t given = 0, last = 0, ran = 0;
+        for (size_t i = 0; i < s.size();) {
+            const pm4::Header h = pm4::decode(s.words()[i]);
+            CHECK(h.kind != pm4::Header::kBad);
+            if (h.opcode == a6xx::CP_SET_BIN_DATA5_OFFSET) given++, last = std::max(last, s.words()[i + 1] >> 22);
+            ran += h.opcode == pm4::kIndirectBuffer;
+            i += 1 + h.count;
+        }
+        CHECK_EQ(given, rows <= 40 ? 16 * rows : 0u);
+        CHECK_EQ(ran, 16 * rows + (rows <= 40 ? 1 : 0));   // (the draws in each tile, and once to bin them)
+        CHECK(last < 32);
+    }
+}
+
+// render::Options::gmemCondDraws: a tile no primitive reaches does not run its draws' words either -- behind the same
+// VSC_STATE bit as its loads and stores. Every bin reached: every tile draws as with kGmemUncondDraws (the same draws seen,
+// the same pixels); none: no tile draws, and each tile's draws are one more skipped CP_COND_REG_EXEC beside its load and
+// its store.
+TEST(a_binned_pass_leaves_out_the_draws_of_tiles_no_primitive_reaches) {
+    std::vector<uint8_t> pixels[2];
+    size_t seen[3] = {};
+    uint32_t skipped[3] = {}, tiles = 0;
+    for (int k = 0; k < 3; k++) {   // 0: every bin reached, kGmemUncondDraws; 1: every bin; 2: none
+        Rig r;
+        auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        fillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(a, &p, nullptr));
+        tiles = p.tiles();
+        render::Options o;
+        o.gmemBinning = true;
+        r.fake->setVscVisible(k == 2 ? 0u : ~0u);
+        auto cb = r.queue->commandBuffer();
+        if (k == 0) cb->setGmemOff(CommandBuffer::kGmemUncondDraws);
+        for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto st = r.fake->stats();
+        CHECK_EQ(st.faults, 0u);
+        if (st.faults) std::printf("       %s\n", st.lastFault.c_str());
+        CHECK_EQ(cb->counts().binnedPasses, 1u);
+        seen[k] = r.fake->drawsSeen().size();
+        skipped[k] = st.condSkipped;
+        if (k < 2) {
+            pixels[k].resize(size_t(1125) * 300 * 4);
+            CHECK(t->read(0, 0, 1125, 300, pixels[k].data(), 1125 * 4, nullptr));
+        } else {
+            CHECK_EQ(coordsWrong(*t), 0u);   // (nothing stored: the memory as it was)
+        }
+    }
+    CHECK(seen[0] > 0);
+    CHECK_EQ(seen[1], seen[0]);
+    CHECK(pixels[0] == pixels[1]);
+    CHECK_EQ(skipped[0], 0u);
+    CHECK_EQ(skipped[1], 0u);
+    CHECK_EQ(seen[2], 0u);
+    CHECK_EQ(skipped[2], 3 * tiles);
+}
+
+// GmemPlan::square (kGmemSquareBins): bins about as tall as wide -- more columns than the strips, within a quarter more
+// bins -- for one attachment and for Maps' 4x colour with its depth and stencil; drawn so, a binned pass's pixels are the
+// strips' to the byte, its tiles the square plan's.
+TEST(square_bins_draw_what_strips_draw) {
+    {
+        Rig r;
+        auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        render::GmemPlan ps, pq;
+        CHECK(render::gmemPlan(a, &ps, nullptr));
+        CHECK(render::gmemPlan(a, &pq, nullptr, ~0u, true));
+        CHECK_EQ(ps.cols, 2u);
+        CHECK(pq.cols > ps.cols);
+        CHECK(pq.tiles() <= ps.tiles() * 5 / 4);
+        CHECK(pq.binW <= pq.binH + 2 * a6xx::kTileAlignW);
+        CHECK(pq.binW % a6xx::kTileAlignW == 0 && pq.binH % a6xx::kTileAlignH == 0);
+        CHECK(pq.cols * pq.binW >= 1125u && pq.rows * pq.binH >= 2436u);
+    }
+    {
+        // (Maps' main pass: 828 x 1792, 4x BGRA8 and a memoryless 4x Depth32Float_Stencil8: 112 strips of 832 x 16)
+        Rig r;
+        TextureDesc cd;
+        cd.type = TextureType::k2DMultisample;
+        cd.samples = 4;
+        cd.format = PixelFormat::kBGRA8Unorm;
+        cd.width = 828;
+        cd.height = 1792;
+        cd.usage = kTextureUsageRenderTarget;
+        std::string why;
+        auto t = Texture::make(*r.gpu, cd, &why);
+        TextureDesc dd = cd;
+        dd.format = PixelFormat::kDepth32FloatStencil8;
+        auto z = Texture::make(*r.gpu, dd, &why);
+        auto out = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        CHECK(t != nullptr && z != nullptr && out != nullptr);
+        if (t == nullptr || z == nullptr || out == nullptr) return;
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kClear;
+        a.store = StoreAction::kDontCare;
+        a.resolve = out.get();
+        a.depth = z.get();
+        a.depthLoad = LoadAction::kClear;
+        a.depthStore = StoreAction::kDontCare;
+        a.stencil = z.get();
+        a.stencilLoad = LoadAction::kClear;
+        a.stencilStore = StoreAction::kDontCare;
+        render::GmemPlan ps, pq;
+        CHECK(render::gmemPlan(a, &ps, nullptr));
+        CHECK(render::gmemPlan(a, &pq, nullptr, ~0u, true));
+        CHECK_EQ(ps.binH, 16u);
+        CHECK(pq.cols > 1u && pq.binH > 16u);
+        CHECK(pq.tiles() <= ps.tiles() * 5 / 4);
+        std::printf("       Maps' pass: strips %ux%u x %u, square %ux%u x %u\n", ps.binW, ps.binH, ps.tiles(), pq.binW, pq.binH, pq.tiles());
+    }
+    std::vector<uint8_t> pixels[2];
+    for (int k = 0; k < 2; k++) {   // 0: strips, 1: square bins
+        Rig r;
+        auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        fillCoords(*t);
+        RenderPass a;
+        a.color0 = t.get();
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(a, &p, nullptr, ~0u, k == 1));
+        render::Options o;
+        o.gmemBinning = true;
+        r.fake->setVscVisible(~0u);
+        auto cb = r.queue->commandBuffer();
+        if (k == 1) cb->setGmemOff(CommandBuffer::kGmemSquareBins);
+        Draw small = wholeDraw(3, 1125, 2436);
+        small.viewport = Viewport{100, 700, 400, 300, 0, 1};
+        CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(colorProgram(), a, small, Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto st = r.fake->stats();
+        CHECK_EQ(st.faults, 0u);
+        if (st.faults) std::printf("       %s\n", st.lastFault.c_str());
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(st.tiles, p.tiles());
+        pixels[k].resize(size_t(1125) * 2436 * 4);
+        CHECK(t->read(0, 0, 1125, 2436, pixels[k].data(), 1125 * 4, nullptr));
+    }
+    CHECK(pixels[0] == pixels[1]);
+}
+
+// A pass tiled over its render area alone has its grid's corner at the area's (aligned down), but the hardware bins the
+// binning pass's primitives on a grid from the window's corner: tile (x, y) would be given the visibility of the bin at
+// (x, y) from the window's corner -- another place on the screen -- and miss draws (the phone: a low-battery alert left
+// out of most frames while a finger moved on it, 19 one-frame flickers in a recording against none without the binning).
+// Such a pass is not binned: its tiles draw every draw (CP_SET_VISIBILITY_OVERRIDE 1), the whole screen's passes still are.
+TEST(a_pass_tiled_over_a_corner_is_not_binned) {
+    Rig r;
+    auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    fillCoords(*t);
+    RenderPass a;
+    a.color0 = t.get();
+    render::Options o;
+    o.gmemBinning = true;
+    auto cb = r.queue->commandBuffer();
+    Draw d = wholeDraw(3);
+    d.viewport = Viewport{300, 1000, 100, 50, 0, 1};
+    CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}, o));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK(s.tiles == 1 && s.binningPasses == 0 && s.binData == 0);
+    CHECK_EQ(cb->counts().binnedPasses, 0u);
+    CHECK_EQ(coordsWrong(*t), 0u);
+    // the whole screen's pass, after it, binned as before
+    auto c2 = r.queue->commandBuffer();
+    CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}, o));
+    c2->commit();
+    c2->waitUntilCompleted();
+    CHECK_EQ(c2->counts().binnedPasses, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
 // A pass whose streams overran their pitch turns the binning off for the queue: the command processor's compare marks
@@ -5801,4 +7720,414 @@ TEST(each_profiled_pass_says_why_it_was_drawn_in_sysmem) {
         CHECK(std::string(cb->passSysmemWhy(0)).find("GMEM off") != std::string::npos);
     }
     CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// --- a multisample pass in tiles: its samples, its depth and its stencil in the bins, resolved by the store -------------
+
+namespace {
+std::shared_ptr<Texture> msDepth(Rig& r, uint32_t samples = 4, PixelFormat f = PixelFormat::kDepth32FloatStencil8) {
+    TextureDesc d;
+    d.type = TextureType::k2DMultisample;
+    d.samples = samples;
+    d.format = f;
+    d.width = d.height = 64;
+    d.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto t = Texture::make(*r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) std::printf("       %s\n", why.c_str());
+    return t;
+}
+// Maps' main pass as it comes (logs/192915: c0 4x BGRA8 sRGB, MultisampleResolve; a memoryless 4x Depth32Float_Stencil8,
+// DontCare both ways): here cleared, to be resolved
+RenderPass msPass(const Texture& ms, const Texture& msd, const Texture& out) {
+    RenderPass p;
+    p.color0 = &ms;
+    p.load = LoadAction::kClear;
+    p.store = StoreAction::kDontCare;
+    const double c[4] = {0.25, 0.5, 0.75, 1.0};
+    for (int k = 0; k < 4; k++) p.clearColor[k] = c[k];
+    p.resolve = &out;
+    p.depth = &msd;
+    p.depthLoad = LoadAction::kClear;
+    p.depthStore = StoreAction::kDontCare;
+    p.clearDepth = 1.0;
+    p.stencil = &msd;
+    p.stencilLoad = LoadAction::kClear;
+    p.stencilStore = StoreAction::kDontCare;
+    p.clearStencil = 0x5a;
+    return p;
+}
+uint32_t pixelsNot(const Texture& t, uint32_t word) {
+    uint32_t off = 0;
+    const uint8_t* p = static_cast<const uint8_t*>(t.contents());
+    for (uint32_t y = 0; y < t.height(); y++)
+        for (uint32_t x = 0; x < t.width(); x++) off += memcmp(p + y * t.bytesPerRow() + x * 4ull, &word, 4) != 0;
+    return off;
+}
+}  // namespace
+
+// The plan: a pixel's bytes in its bin are all its samples' (16 for 4x BGRA8), the depth's 4 a sample and the S8 plane's
+// 1 after the colour, each bin apart and below the colour cache, the bins sized for the widest of the three
+TEST(a_multisample_pass_plans_its_samples_depth_and_stencil_in_gmem) {
+    Rig r;
+    TextureDesc cd;
+    cd.type = TextureType::k2DMultisample;
+    cd.samples = 4;
+    cd.format = PixelFormat::kBGRA8Unorm;
+    cd.width = 828;
+    cd.height = 1792;
+    cd.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto ms = Texture::make(*r.gpu, cd, &why);
+    TextureDesc dd = cd;
+    dd.format = PixelFormat::kDepth32FloatStencil8;
+    auto msd = Texture::make(*r.gpu, dd, &why);
+    auto out = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    CHECK(ms != nullptr && msd != nullptr && out != nullptr);
+    if (ms == nullptr || msd == nullptr || out == nullptr) return;
+    const RenderPass a = msPass(*ms, *msd, *out);
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, &why));
+    if (!why.empty()) std::printf("       %s\n", why.c_str());
+    CHECK_EQ(p.samples, 4u);
+    CHECK_EQ(p.bpp[0], 16u);
+    CHECK_EQ(p.depthBpp, 16u);
+    CHECK_EQ(p.stencilBpp, 4u);
+    CHECK(p.base[0] + p.room[0] <= p.depthBase && p.depthBase + p.depthRoom <= p.stencilBase && p.stencilBase + p.stencilRoom <= a6xx::kGmemCcuColorOffset);
+    const uint64_t bin = uint64_t(p.binW) * p.binH;
+    CHECK(bin * 16 <= p.room[0] && bin * 16 <= p.depthRoom && bin * 4 <= p.stencilRoom);
+    CHECK(p.cols * p.binW >= 828 && p.rows * p.binH >= 1792);
+    std::printf("       828x1792 4x BGRA8 + 4x D32S8: %u x %u tiles of %u x %u\n", p.cols, p.rows, p.binW, p.binH);
+    // what stays in sysmem: a depth loaded or stored, a depth of other samples, a resolve into another format
+    for (int k = 0; k < 3; k++) {
+        RenderPass b = a;
+        if (k == 0) b.depthLoad = LoadAction::kLoad;
+        if (k == 1) b.depthStore = StoreAction::kStore;
+        if (k == 2) b.stencilStore = StoreAction::kStore;
+        std::string w;
+        CHECK(!render::gmemPlan(b, &p, &w) && !w.empty());
+    }
+    auto rgba16 = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+    RenderPass c = a;
+    c.resolve = rgba16.get();
+    std::string w;
+    CHECK(!render::gmemPlan(c, &p, &w));
+    CHECK(w.find("resolve") != std::string::npos);
+}
+
+// Through the command buffer: the pass in tiles (whatever its draws: a multisample pass always is), the colour, the depth
+// and the stencil cleared in the bins (no fill of memory), the samples never stored (DontCare), and the store's event
+// blit averaging each pixel's four samples into the resolve texture -- the clear colour, 40 80 bf ff, everywhere
+TEST(a_multisample_pass_in_tiles_clears_its_bins_and_the_store_resolves) {
+    Rig r;
+    auto ms = msTarget(r);
+    auto msd = msDepth(r);
+    auto out = target(r);
+    if (ms == nullptr || msd == nullptr || out == nullptr) return;
+    std::memset(out->contents(), 0x11, out->bytesPerRow() * 64);
+    const RenderPass a = msPass(*ms, *msd, *out);
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw d = wholeDraw(3);
+    d.depth = DepthState{1, true};
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(p, a, d, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    const uint32_t tiles = cb->counts().tiles;
+    CHECK(tiles >= 1);
+    CHECK_EQ(s.tileClears, 3 * tiles);   // the colour, the depth, the stencil
+    CHECK_EQ(s.tileLoads, 0u);
+    CHECK_EQ(s.tileStores, tiles);       // the resolve alone
+    CHECK_EQ(s.tiledFills, 0u);
+    CHECK_EQ(s.fills, 0u);
+    CHECK_EQ(s.copies, 0u);              // (no 2D resolve after it)
+    CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
+}
+
+// The same pass keeping its depth (Store) cannot be tiled: in sysmem, the samples written as it draws, and its resolve the
+// 2D engine's after it -- the same picture
+TEST(a_multisample_pass_in_sysmem_is_resolved_after_it) {
+    Rig r;
+    auto ms = msTarget(r);
+    auto msd = msDepth(r);
+    auto out = target(r);
+    if (ms == nullptr || msd == nullptr || out == nullptr) return;
+    std::memset(out->contents(), 0x11, out->bytesPerRow() * 64);
+    RenderPass a = msPass(*ms, *msd, *out);
+    a.depthStore = StoreAction::kStore;
+    a.stencilStore = StoreAction::kStore;
+    Program p = flatProgram();
+    p.samples = 4;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(p, a, wholeDraw(3), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(cb->counts().gmemPasses, 0u);
+    CHECK_EQ(r.fake->stats().copies, 1u);
+    CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
+}
+
+// A pass whose render target is smaller than its attachments (MTLRenderPassDescriptor's renderTargetWidth): its Clear, its draws and
+// its resolve go as far as it does and the rest stays -- and all of it is cleared where nothing is drawn, as on a Mac. What is
+// resolved lands in the slice asked for, by the 2D engine and out of the tiles alike
+TEST(a_pass_smaller_than_its_attachments_leaves_the_rest_of_them) {
+    Rig r;
+    TextureDesc desc;
+    desc.type = TextureType::k2DArray, desc.format = PixelFormat::kRGBA8Unorm, desc.width = desc.height = 64, desc.depth = 3;
+    desc.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    std::string why;
+    auto t = target(r);
+    auto ms = msTarget(r);
+    auto layers = Texture::make(*r.gpu, desc, &why);
+    CHECK(t != nullptr && ms != nullptr && layers != nullptr);
+    if (t == nullptr || ms == nullptr || layers == nullptr) return;
+    const uint32_t colour = 0xffbf8040u;
+    // the pixels of a slice that are not what is wanted: the colour in W x H of the corner, the canary past it
+    auto wrong = [&](const Texture& of, uint32_t slice, uint32_t W, uint32_t H) {
+        uint32_t off = 0;
+        for (uint32_t y = 0; y < 64; y++) {
+            for (uint32_t x = 0; x < 64; x++) {
+                const uint32_t want = x < W && y < H ? colour : 0xa5a5a5a5u;
+                off += memcmp(static_cast<const uint8_t*>(of.contents()) + slice * of.sliceBytes() + y * of.bytesPerRow() + x * 4ull, &want, 4) != 0;
+            }
+        }
+        return off;
+    };
+    auto ran = [&](CommandBuffer& cb) {
+        cb.commit();
+        cb.waitUntilCompleted();
+        if (cb.status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb.error().c_str(), r.fake->stats().lastFault.c_str());
+        return cb.status() == CommandBuffer::kCompleted && r.fake->stats().faults == 0;
+    };
+    RenderPass pass = clearPass(t.get(), 0.25, 0.5, 0.75, 1.0);
+    pass.width = 20, pass.height = 12;
+    std::memset(t->contents(), 0xa5, t->bytesPerRow() * 64);
+    // (in tiles the Clear goes on to the granule's edge: 32 columns)
+    for (const bool tiles : {false, true}) {
+        render::Options o;
+        o.gmem = tiles;
+        std::memset(t->contents(), 0xa5, t->bytesPerRow() * 64);
+        auto drawn = r.queue->commandBuffer();
+        CHECK(drawn->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}, o));
+        CHECK(ran(*drawn));
+        CHECK_EQ(drawn->counts().gmemPasses, tiles ? 1u : 0u);
+        CHECK_EQ(wrong(*t, 0, tiles ? 32 : 20, 12), 0u);
+    }
+    auto cleared = r.queue->commandBuffer();
+    CHECK(cleared->clear(pass));
+    CHECK(ran(*cleared));
+    CHECK_EQ(wrong(*t, 0, 64, 64), 0u);
+    Program p = flatProgram();
+    p.samples = 4;
+    for (const uint32_t width : {0u, 24u}) {
+        RenderPass many = clearPass(ms.get(), 0.25, 0.5, 0.75, 1.0);
+        many.store = StoreAction::kDontCare, many.resolve = layers.get(), many.resolveSlice = 2, many.width = width;
+        std::memset(layers->contents(), 0xa5, 3 * layers->sliceBytes());
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(p, many, wholeDraw(3), Bindings{}, Bindings{}));
+        CHECK(ran(*cb));
+        CHECK_EQ(cb->counts().gmemPasses, width == 0 ? 1u : 0u);
+        CHECK_EQ(wrong(*layers, 2, width == 0 ? 64 : width, 64), 0u);
+        CHECK_EQ(wrong(*layers, 0, 0, 0) + wrong(*layers, 1, 0, 0), 0u);
+    }
+    // a draw into the whole after one into a corner is another pass, and into another slice's resolve too
+    RenderPass load;
+    load.color0 = t.get(), load.width = 20;
+    auto cb = r.queue->commandBuffer();
+    render::Options sysmem;
+    sysmem.gmem = false;
+    CHECK(cb->draw(flatProgram(), load, wholeDraw(), Bindings{}, Bindings{}, sysmem));
+    CHECK(cb->draw(flatProgram(), load, wholeDraw(), Bindings{}, Bindings{}, sysmem));
+    CHECK_EQ(cb->counts().passes, 1u);
+    load.width = 0;
+    CHECK(cb->draw(flatProgram(), load, wholeDraw(), Bindings{}, Bindings{}, sysmem));
+    CHECK_EQ(cb->counts().passes, 2u);
+    CHECK(ran(*cb));
+}
+
+// A draw that reads the multisample target in a tile reads its bin: GMEM's layout, the bin's rows of all four samples
+// (16 bytes a pixel), the samples' count kept so that its sample is fetched as in memory; the depth's and the stencil's
+// bins in RB_DEPTH_BUFFER_BASE_GMEM and RB_STENCIL_BUFFER_BASE_GMEM
+TEST(a_draw_in_a_multisample_tile_fetches_its_bin_and_tests_its_depth_there) {
+    using namespace a6xx;
+    Rig r;
+    auto ms = msTarget(r);
+    auto msd = msDepth(r);
+    auto out = target(r);
+    if (ms == nullptr || msd == nullptr || out == nullptr) return;
+    RenderPass a = msPass(*ms, *msd, *out);
+    a.load = LoadAction::kLoad;   // (the samples as they are: a fetch reads them)
+    render::GmemPlan plan;
+    std::string why;
+    CHECK(render::gmemPlan(a, &plan, &why));
+    const uint32_t full[4] = {0, 0, 63, 63};
+    CHECK(render::gmemTiles(&plan, full));
+    Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    fb.samples = 4;
+    for (uint32_t i = 0; i < kMaxTextureSlots; i++) {
+        if (fb.fs.k.textures[i].fbTarget != 0) fb.fs.k.textures[i].dim = kTexDimMS;
+    }
+    fb.fs.perSamp = 1;
+    fb.fs.sampleIdRegid = regid(1, 0);
+    Draw d = wholeDraw(6);
+    d.depth = DepthState{1, true};
+    Encoded e(r, fb, a, d, render::Options{}, Bindings{}, Bindings{}, &plan);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    const uint32_t* t = e.tableWords() + render::kTableFsAt / 4;
+    CHECK_EQ((t[0] & A6XX_TEX_CONST_0_TILE_MODE__MASK) >> A6XX_TEX_CONST_0_TILE_MODE__SHIFT, uint32_t(TILE6_2));
+    CHECK_EQ(t[0] & A6XX_TEX_CONST_0_SAMPLES__MASK, A6XX_TEX_CONST_0_SAMPLES(MSAA_FOUR));
+    CHECK_EQ(t[2], A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(plan.binW * 16));
+    CHECK_EQ(t[4], plan.base[0]);
+    CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 5), plan.depthBase);
+    CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 5), plan.stencilBase);
+    // and through the command buffer, on the model: the fetch's descriptor and the bins judged in every tile
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(fb, a, d, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    CHECK_EQ(r.fake->stats().tileLoads, cb->counts().tiles);
+}
+
+// A GPU-only multisample target resolved and not stored by a pass in tiles is undefined after it (Metal's contract):
+// the next frame's pass, which loads it (Maps' main pass: Load, then MultisampleResolve), loads nothing -- 23 MB of
+// samples a frame. Memory a processor may write (not GPU-only) is loaded as asked; and any write in between (a Clear of
+// it in a pass of its own) makes it defined again, loaded again.
+TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
+    for (int gpuOnly = 0; gpuOnly < 2; gpuOnly++) {
+        Rig r;
+        auto ms = msTarget(r);
+        auto msd = msDepth(r);
+        auto out = target(r);
+        if (ms == nullptr || msd == nullptr || out == nullptr) return;
+        ms->buffer()->setGpuOnly(gpuOnly != 0);
+        Program p = flatProgram();
+        p.samples = 4;
+        auto frame = [&](LoadAction load) {
+            RenderPass a = msPass(*ms, *msd, *out);
+            a.load = load;
+            auto cb = r.queue->commandBuffer();
+            CHECK(cb->draw(p, a, wholeDraw(3), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            return cb->counts().tiles;
+        };
+        frame(LoadAction::kClear);
+        CHECK_EQ(ms->buffer()->discarded(), gpuOnly != 0);
+        uint32_t before = r.fake->stats().tileLoads;
+        const uint32_t tiles = frame(LoadAction::kLoad);
+        CHECK_EQ(r.fake->stats().tileLoads - before, gpuOnly ? 0u : tiles);
+        // a Clear of its own in between: defined, loaded
+        RenderPass c;
+        c.color0 = ms.get();
+        c.load = LoadAction::kClear;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->clear(c));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(!ms->buffer()->discarded());
+        before = r.fake->stats().tileLoads;
+        frame(LoadAction::kLoad);
+        CHECK_EQ(r.fake->stats().tileLoads - before, tiles);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+// A draw said to cover the window (CommandBuffer::setCovers) leaves out the draws of its pass before it, and only where it
+// replaces what they did: not when it blends, not when its viewport is smaller, not in the next pass, and once for each saying.
+TEST(draws_hidden_by_a_covering_one_are_left_out) {
+    enum Kind { kPlain, kNotSaid, kBlends, kSmaller, kNextPass, kSaidBefore, kKinds };
+    for (const bool tiles : {false, true}) {
+        for (int kind = 0; kind < kKinds; kind++) {
+            Rig r;
+            auto t = target(r, 256, 256, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            auto other = target(r, 256, 256, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            RenderPass a, b;
+            a.color0 = t.get();
+            b.color0 = other.get();
+            const Program plain = flatProgram();
+            Program last = flatProgram();
+            last.blend.enabled = kind == kBlends;
+            Draw whole = wholeDraw(6, 256, 256), d = whole;
+            if (kind == kSmaller) d.viewport = Viewport{0, 0, 255, 256, 0, 1};
+            auto cb = r.queue->commandBuffer();
+            cb->setGmem(tiles);
+            for (int i = 0; i < 3; i++) {
+                if (kind == kSaidBefore && i == 0) cb->setCovers();   // (nothing before it: and the saying is spent)
+                CHECK(cb->draw(plain, a, whole, Bindings{}, Bindings{}, {}));
+            }
+            if (kind != kNotSaid && kind != kSaidBefore) cb->setCovers();
+            CHECK(cb->draw(last, kind == kNextPass ? b : a, d, Bindings{}, Bindings{}, {}));
+            CHECK(cb->draw(plain, kind == kNextPass ? b : a, whole, Bindings{}, Bindings{}, {}));
+            CHECK_EQ(cb->hiddenDraws(), kind == kPlain ? 3u : 0u);
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            if (!tiles) CHECK_EQ(r.fake->stats().draws, kind == kPlain ? 2u : 5u);
+        }
+    }
+}
+
+// A render target out of the pool holds what the memory's last owner left until something may see it: a pass that begins with
+// a clear or with DontCare spares it the zeros, and a pass that loads it, a copy, a draw that samples it and the processor all
+// find zeros, as in memory new from the driver.
+TEST(a_target_from_the_pool_is_zeroed_where_it_is_seen) {
+    enum Use { kClear, kDontCare, kLoad, kSampled, kCopied, kLooked, kUses };
+    for (int how = 0; how < kUses; how++) {
+        Rig r;
+        r.gpu->setPoolEnabled(true);
+        auto make = [&] { return target(r, 256, 256, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm); };
+        uint32_t handle = 0;
+        {
+            auto old = make();
+            handle = old->buffer()->bo().handle();
+            CHECK(!old->buffer()->unzeroed());   // (the driver's own)
+            std::memset(old->contents(), 0xab, 256 * 256 * 4);
+        }
+        auto other = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto t = make();
+        CHECK_EQ(t->buffer()->bo().handle(), handle);
+        CHECK(t->buffer()->unzeroed());
+        const auto* p = static_cast<const uint8_t*>(t->buffer()->bo().cpu());
+        CHECK_EQ(p[0], 0xabu);
+        auto cb = r.queue->commandBuffer();
+        RenderPass a;
+        Bindings fsb;
+        Sampler smp = nearestClamp();
+        a.color0 = how == kSampled ? other.get() : t.get();
+        a.load = how == kClear ? LoadAction::kClear : how == kDontCare ? LoadAction::kDontCare : LoadAction::kLoad;
+        if (how == kSampled) {
+            fsb.textures = {t.get()};
+            fsb.samplers = {&smp};
+            CHECK(cb->draw(texProgram(), a, wholeDraw(6, 64, 64), Bindings{}, fsb, {}));
+        } else if (how == kCopied) {
+            CHECK(cb->copy(*t->buffer(), 0, *other->buffer(), 0, 4096));
+        } else if (how == kLooked) {
+            CHECK(t->contents() != nullptr);
+        } else {
+            CHECK(cb->draw(flatProgram(), a, wholeDraw(6, 256, 256), Bindings{}, Bindings{}, {}));
+        }
+        CHECK(!t->buffer()->unzeroed());
+        CHECK_EQ(p[0], how == kClear || how == kDontCare ? 0xabu : 0u);
+        CHECK_EQ(p[256 * 256 * 4 - 1], how == kClear || how == kDontCare ? 0xabu : 0u);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+    }
 }

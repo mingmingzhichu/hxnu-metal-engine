@@ -5,12 +5,12 @@
 #include <cfloat>
 #include <cstring>
 
-#include "hakios-metal/a6xx.hpp"
-#include "hakios-metal/pm4.hpp"
+#include "adreno/a6xx.hpp"
+#include "adreno/pm4.hpp"
 #include "test.hpp"
 
-using namespace hakios::metal::a6xx;
-namespace pm4 = hakios::metal::pm4;
+using namespace gpu::engine::a6xx;
+namespace pm4 = gpu::engine::pm4;
 
 TEST(a6xx_type7_headers_for_the_dispatch_packets) {
     // CP_LOAD_STATE6_FRAG 0x34 = 011 0100, three ones: its bit (23) is 0. count 3 = 11, two ones: bit 15 is 1.

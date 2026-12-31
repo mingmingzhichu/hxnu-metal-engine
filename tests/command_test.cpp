@@ -3,13 +3,14 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <map>
 #include <random>
 
-#include "hakios-metal/command.hpp"
-#include "hakios-metal/fake_gpu.hpp"
+#include "core/command.hpp"
+#include "adreno/fake_gpu.hpp"
 #include "test.hpp"
 
-using namespace hakios::metal;
+using namespace gpu::engine;
 
 namespace {
 struct Rig {
@@ -25,7 +26,7 @@ struct Rig {
     }
     FakeGpu* fake;
     std::unique_ptr<Gpu> gpu;
-    std::unique_ptr<CommandQueue> queue;
+    std::shared_ptr<CommandQueue> queue;
 };
 
 std::shared_ptr<Buffer> buffer(Rig& r, uint64_t n) {
@@ -37,7 +38,7 @@ std::shared_ptr<Buffer> buffer(Rig& r, uint64_t n) {
 }  // namespace
 
 TEST(gpu_params) {
-    // what the kernel answers (hakios: bsd/dev/hakios.adreno.c, hakios_gpu_parameter), written here from that source by
+    // what the kernel answers (darwin: bsd/dev/darwin.adreno.c, darwin_gpu_parameter), written here from that source by
     // hand, so that the fake and this test are two readings of it and not one
     Rig r;
     uint64_t v = 0;
@@ -105,6 +106,53 @@ TEST(fill_any_length) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// iOS's fillBuffer takes any range of bytes (a Mac's wants multiples of 4): every start in a word, every length around
+// one and two of them, and a long one, with the bytes on either side as they were
+TEST(fill_from_any_byte_to_any_other) {
+    Rig r;
+    auto b = buffer(r, 1 << 16);
+    auto* p = static_cast<uint8_t*>(b->contents());
+    uint32_t wrong = 0, refused = 0;
+    for (uint64_t at = 60; at < 68; at++) {
+        for (uint64_t len : {0ull, 1ull, 2ull, 3ull, 4ull, 5ull, 6ull, 7ull, 8ull, 9ull, 1023ull, 40001ull}) {
+            memset(p, 0x11, 1 << 16);
+            auto cb = r.queue->commandBuffer();
+            refused += !cb->fill(*b, at, len, 0xa5);
+            cb->commit();
+            cb->waitUntilCompleted();
+            for (uint64_t i = 0; i < 1 << 16; i++) wrong += p[i] != (i >= at && i < at + len ? 0xa5 : 0x11);
+        }
+    }
+    CHECK_EQ(refused, 0u);
+    CHECK_EQ(wrong, 0u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+// A command buffer of more words than one CP_INDIRECT_BUFFER counts (IB_SIZE: 20 bits, 0xfffff words): 180 000 fills
+// of a word each, six words of stream apiece, some 1.08 million words. Handed over as one IB, the command processor ran
+// its size modulo 2^20 (the fake faults such an IB, as the GPU would cut it); as IBs cut between packets every fill
+// lands. The control: the words before the first fill's and after the last one's are left as they were.
+TEST(a_command_buffer_longer_than_one_indirect_buffer_runs_whole) {
+    Rig r;
+    constexpr uint32_t kFills = 180000;
+    auto b = buffer(r, 4ull * (kFills + 2));
+    memset(b->contents(), 0x11, 4ull * (kFills + 2));
+    auto cb = r.queue->commandBuffer();
+    bool recorded = true;
+    for (uint32_t i = 0; i < kFills; i++) recorded = cb->fill(*b, 4ull * (i + 1), 4, uint8_t(i % 251 + 1)) && recorded;
+    CHECK(recorded);
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    const auto* p = static_cast<const uint8_t*>(b->contents());
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < kFills; i++) wrong += p[4ull * (i + 1)] != uint8_t(i % 251 + 1) || p[4ull * (i + 1) + 3] != uint8_t(i % 251 + 1);
+    CHECK_EQ(wrong, 0u);
+    CHECK(p[0] == 0x11 && p[3] == 0x11 && p[4ull * (kFills + 1)] == 0x11);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 TEST(copy_then_fill_in_one_buffer_keeps_order) {
     Rig r;
     auto a = buffer(r, 4096), b = buffer(r, 4096);
@@ -149,7 +197,7 @@ TEST(unaligned_copies_go_through_the_2d_engine_byte_for_byte) {
     CHECK_EQ(pb[21029], 0xee);
 }
 
-TEST(copies_outside_a_buffer_and_unaligned_fills_are_refused) {
+TEST(copies_and_fills_outside_a_buffer_are_refused) {
     Rig r;
     auto a = buffer(r, 4096), b = buffer(r, 4096);
     auto cb = r.queue->commandBuffer();
@@ -163,7 +211,33 @@ TEST(copies_outside_a_buffer_and_unaligned_fills_are_refused) {
     CHECK_EQ(handled.load(), 1);
     CHECK_EQ(r.fake->stats().submits, 0u);    // nothing of it reached the GPU
     auto cb2 = r.queue->commandBuffer();
-    CHECK(!cb2->fill(*b, 2, 4, 0));
+    CHECK(!cb2->fill(*b, 4094, 3, 0));
+    CHECK(!cb2->fill(*b, 4097, 0, 0));
+    CHECK(!cb2->fill(*b, 1, UINT64_MAX, 0));
+}
+
+// ... and with setSkipRefused only that copy or fill is left out, as a draw or a dispatch is: the work beside it is done.
+TEST(a_refused_copy_is_left_out_when_the_buffer_skips_refusals) {
+    Rig r;
+    auto a = buffer(r, 1024), b = buffer(r, 1024);
+    memset(a->contents(), 0x11, 1024);
+    memset(b->contents(), 0, 1024);
+    auto cb = r.queue->commandBuffer();
+    cb->setSkipRefused(true);
+    CHECK(!cb->copy(*a, 512, *b, 0, 513));
+    CHECK(cb->lastSkipped().find("a copy of 513 bytes outside a buffer") != std::string::npos);
+    CHECK(!cb->fill(*b, 1024, 1, 0xff));
+    CHECK(cb->lastSkipped().find("a fill of 1 bytes outside the buffer") != std::string::npos);
+    CHECK(cb->copy(*a, 0, *b, 0, 512));
+    CHECK(cb->fill(*b, 512, 512, 0x22));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->skipped(), 2u);
+    const uint8_t* p = static_cast<const uint8_t*>(b->contents());
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < 1024; i++) wrong += p[i] != (i < 512 ? 0x11 : 0x22);
+    CHECK_EQ(wrong, 0u);
 }
 
 TEST(handlers_run_in_commit_order_while_the_gpu_is_behind) {
@@ -218,6 +292,89 @@ TEST(buffers_are_given_back) {
         CHECK(r.fake->liveBuffers() >= 2);
     }
     CHECK_EQ(r.fake->liveBuffers(), 0u);
+}
+
+// A kernel with so many bytes to give and no more: what the pool keeps for a next time is given back before a program is
+// told that there is no memory
+TEST(gpu_bo_pool_is_given_back_when_memory_runs_out) {
+    struct SmallMemory : Transport {
+        FakeGpu inner;
+        uint64_t left = 4 << 20;
+        std::map<uint32_t, uint64_t> sizes;
+        int call(uint32_t r, void* d, size_t s) override {
+            if (r == kGemNew && static_cast<MsmGemNew*>(d)->size > left) return ENOMEM;
+            const uint32_t closed = r == kGemClose ? static_cast<DrmGemClose*>(d)->handle : 0;
+            const int e = inner.call(r, d, s);
+            if (e == 0 && r == kGemNew) {
+                auto* n = static_cast<MsmGemNew*>(d);
+                left -= sizes[n->handle] = n->size;
+            }
+            if (e == 0 && closed != 0) left += sizes[closed], sizes.erase(closed);
+            return e;
+        }
+        void* map(uint32_t h, uint64_t s) override { return inner.map(h, s); }
+        void unmap(uint32_t h, void* a) override { inner.unmap(h, a); }
+        int64_t nowNs() override { return inner.nowNs(); }
+    };
+    Gpu gpu(std::make_unique<SmallMemory>());
+    gpu.setPoolEnabled(true);
+    int e = 0;
+    for (uint32_t i = 0; i < 3; i++) CHECK(gpu.newBo(1 << 20, kBoWriteCombined, &e) != nullptr);   // (each let go at once: one kept)
+    std::unique_ptr<Bo> large = gpu.newBo(4 << 20, kBoWriteCombined, &e);
+    CHECK(large != nullptr);
+    CHECK_EQ(e, 0);
+    CHECK(gpu.newBo(1 << 20, kBoWriteCombined, &e) == nullptr);   // (nothing kept, nothing left)
+    CHECK_EQ(e, ENOMEM);
+    CHECK(gpu.newBo(UINT64_MAX - 5, kBoWriteCombined, &e) == nullptr);
+    CHECK_EQ(e, EINVAL);
+}
+
+TEST(gpu_bo_pool_reuses_zeros_and_cleans_up) {
+    struct SharedFakeTransport : Transport {
+        std::shared_ptr<FakeGpu> inner = std::make_shared<FakeGpu>();
+        int call(uint32_t r, void* d, size_t s) override { return inner->call(r, d, s); }
+        void* map(uint32_t h, uint64_t s) override { return inner->map(h, s); }
+        void unmap(uint32_t h, void* a) override { inner->unmap(h, a); }
+        int64_t nowNs() override { return inner->nowNs(); }
+    };
+    auto t = std::make_unique<SharedFakeTransport>();
+    std::shared_ptr<FakeGpu> fake = t->inner;
+    {
+        Gpu gpu(std::move(t));
+        gpu.setPoolEnabled(true);
+        std::string why;
+        uint32_t handle1 = 0;
+        {
+            auto b1 = newBuffer(gpu, 32768, &why, true);
+            CHECK(b1 != nullptr);
+            handle1 = b1->bo().handle();
+            std::memset(b1->contents(), 0xab, 32768);
+        }
+        // Bo is held in pool (1 live buffer on fake) and allocatedBytes dropped to 0
+        CHECK_EQ(gpu.allocatedBytes(), 0ull);
+        CHECK_EQ(fake->liveBuffers(), 1u);
+        {
+            bool reused = false;
+            int err = 0;
+            auto bo2 = gpu.newBo(32768, kBoWriteCombined, &err, true, &reused);
+            CHECK(bo2 != nullptr && reused);
+            CHECK_EQ(bo2->handle(), handle1);
+            const auto* p = static_cast<const uint8_t*>(bo2->cpu());
+            CHECK_EQ(p[0], 0);
+            CHECK_EQ(p[32767], 0);
+        }
+        {
+            // Unzeroed buffer preserves tail padding zeroing when requested via newBuffer(..., false)
+            auto b3 = newBuffer(gpu, 32000, &why, false);
+            CHECK(b3 != nullptr);
+            CHECK_EQ(b3->bo().handle(), handle1);
+            const auto* p = static_cast<const uint8_t*>(b3->contents());
+            CHECK_EQ(p[32000], 0);
+            CHECK_EQ(p[32063], 0);
+        }
+    }
+    // Destruction of GPU drains the pool and frees all kernel buffers
+    CHECK_EQ(fake->liveBuffers(), 0u);
 }
 
 TEST(a_bad_stream_is_a_hang_the_kernel_resets_the_gpu_for) {
@@ -291,6 +448,28 @@ TEST(without_recovery_the_first_hang_ends_every_later_wait) {
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kError);
     CHECK(cb->error().find("without gpu_recover=1") != std::string::npos);
+}
+
+TEST(a_hang_with_no_reset_quarantines_the_command_buffers_memory) {
+    // Without gpu_recover=1 a wait times out with the GPU neither finishing the work nor reset: it may still be reading
+    // the command buffer's command BO, slabs and stamps. They must not go back to a pool for the next buffer to overwrite
+    // -- the queue holds the whole command buffer in quarantine instead.
+    Rig r(false, 0, false);
+    int e = 0;
+    auto bo = r.gpu->newBo(4096, 0, &e);
+    static_cast<uint32_t*>(bo->cpu())[0] = pm4::type7(0x7f, 0) ^ (1u << 15);   // a packet the GPU hangs on
+    uint32_t fence = 0;
+    CHECK_EQ(r.gpu->submit(0, *bo, 0, 1, {}, &fence), 0);
+    CHECK_EQ(r.gpu->wait(0, fence, 1000000000), ETIMEDOUT);   // wedged, no reset
+    CHECK_EQ(r.gpu->faults(), 0ull);
+    CHECK_EQ(r.queue->quarantinedCount(), size_t(0));
+    auto b = buffer(r, 4096);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->fill(*b, 0, 4096, 0x11));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kError);
+    CHECK_EQ(r.queue->quarantinedCount(), size_t(1));   // its memory held, not pooled
 }
 
 TEST(a_fence_never_handed_out_is_a_hang) {

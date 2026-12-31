@@ -1,4 +1,4 @@
-hakios-metal is MIT licensed (LICENSE).
+gpu is MIT licensed (LICENSE).
 
 The numbers in it that describe the Adreno GPU -- the layout of the command processor's packet headers, the opcodes,
 the register offsets and their bitfields, the texture and buffer descriptor words, the sequence of state a compute
@@ -27,5 +27,5 @@ Values are facts and carry no licence; where a comment reproduces Mesa's wording
   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
-The shader kernels under tools/kernels/ and tests/fixtures/ are this project's own, written here; none is Apple's,
+The shader kernels under tests/shaders/ and tests/fixtures/ are this project's own, written here; none is Apple's,
 and no file of Apple's is an input to anything in this repository.

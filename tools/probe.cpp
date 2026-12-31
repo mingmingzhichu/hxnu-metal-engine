@@ -1,11 +1,11 @@
-// hakios-metal-probe: the driver's core on the phone's real GPU. What the tests check against the fake GPU, done by
+// gpu-probe: the driver's core on the phone's real GPU. What the tests check against the fake GPU, done by
 // the Adreno: a copy of a megabyte, fills of every awkward length, a chain of command buffers whose handlers must run
 // in order, how fast a copy goes, kernels of our own over buffers and then over textures (an image written through the
 // IBO table, a texture read through the texture table, a sampler), each result compared with the kernel's own rule;
 // then the first draw (stage 9): one triangle, the pair, per-vertex colours, into a 64x64 target, each pixel against
 // the rule the probe computes from the shaders' text.
 // One line per check, "probe: ok ..." or "probe: FAIL ...", and a last line with the count; the exit status is the
-// number of failures. Run it from a job list (hakios: RC_JOBS, EXTRA=).
+// number of failures. Run it from a job list (darwin: RC_JOBS, EXTRA=).
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -21,87 +21,88 @@
 #include <IOSurface/IOSurfaceRef.h>
 #endif
 
-#include "hakios-metal/command.hpp"
-#include "hakios-metal/compiler.hpp"
-#include "hakios-metal/metallib.hpp"
-#include "hakios-metal/texture.hpp"
-#include "../tests/fixtures/end_only.hpp"
-#include "../tests/fixtures/fill_id.hpp"
-#include "../tests/fixtures/fill_id_air.hpp"
-#include "../tests/fixtures/chain160_air.hpp"
-#include "../tests/fixtures/chain220_air.hpp"
-#include "../tests/fixtures/long_chain_air.hpp"
-#include "../tests/fixtures/fill_id_bc.hpp"
-#include "../tests/fixtures/clz_id_bc.hpp"
-#include "../tests/fixtures/bytes_id_bc.hpp"
-#include "../tests/fixtures/uniform_id_bc.hpp"
-#include "../tests/fixtures/pack_id_bc.hpp"
-#include "../tests/fixtures/undef_phi_id_bc.hpp"
-#include "../tests/fixtures/ballot_id_bc.hpp"
-#include "../tests/fixtures/width_id_bc.hpp"
-#include "../tests/fixtures/depth_fs_bc.hpp"
-#include "../tests/fixtures/dual_fs_bc.hpp"
-#include "../tests/fixtures/tri_pos_vs_bc.hpp"
-#include "../tests/fixtures/tex_copy_air.hpp"
-#include "../tests/fixtures/tex_copy_bc.hpp"
-#include "../tests/fixtures/tex_fill_air.hpp"
-#include "../tests/fixtures/tex_fill_bc.hpp"
-#include "../tests/fixtures/tex_fill_h_air.hpp"
-#include "../tests/fixtures/tex_fill_h_bc.hpp"
-#include "../tests/fixtures/tex_fill_arr_air.hpp"
-#include "../tests/fixtures/tex_fill_3d_air.hpp"
-#include "../tests/fixtures/pvt_fill_air.hpp"
-#include "../tests/fixtures/tg_arg_air.hpp"
-#include "../tests/fixtures/ptr_phi_air.hpp"
-#include "../tests/fixtures/tex_sample_wide_air.hpp"
-#include "../tests/fixtures/argbuf_res_bc.hpp"
-#include "../tests/fixtures/tex_sample_gid_air.hpp"
-#include "../tests/fixtures/tex_sample_gid_bc.hpp"
-#include "../tests/fixtures/tex_col16_bc.hpp"
-#include "../tests/fixtures/tri_color_fs_air.hpp"
-#include "../tests/fixtures/tri_color_fs_bc.hpp"
-#include "../tests/fixtures/tri_color_vs_air.hpp"
-#include "../tests/fixtures/tri_color_vs_bc.hpp"
-#include "../tests/fixtures/tri_flat_fs_air.hpp"
-#include "../tests/fixtures/tri_cflat_fs_air.hpp"
-#include "../tests/fixtures/tri_attr_vs_air.hpp"
-#include "../tests/fixtures/tri_tex_fs_air.hpp"
-#include "../tests/fixtures/tri_null_fs_air.hpp"
-#include "../tests/fixtures/tri_mrt_fs_air.hpp"
-#include "../tests/fixtures/tri_fb_fs_air.hpp"
-#include "../tests/fixtures/tri_base_vs_air.hpp"
-#include "../tests/fixtures/tri_pvt_fs_air.hpp"
-#include "../tests/fixtures/chain_fs_air.hpp"
-#include "../tests/fixtures/tri_tex3d_fs_air.hpp"
-#include "../tests/fixtures/tri_tex2da_fs_air.hpp"
-#include "../tests/fixtures/tri_pntc_fs_air.hpp"
-#include "../tests/fixtures/tri_pt_vs_air.hpp"
-#include "../tests/fixtures/tri_vtex_vs_air.hpp"
-#include "../tests/fixtures/tri_shadow_fs_air.hpp"
-#include "../tests/fixtures/tri_arr_vs_air.hpp"
-#include "../tests/fixtures/tri_ms_fs_air.hpp"
-#include "../tests/fixtures/tri_cube_fs_air.hpp"
-#include "../tests/fixtures/tri_cuba_fs_air.hpp"
-#include "../tests/fixtures/tri_tex1da_fs_air.hpp"
-#include "../tests/fixtures/tri_tex1d_fs_air.hpp"
-#include "../tests/fixtures/tri_half_fs_air.hpp"
-#include "../tests/fixtures/tri_tex39_fs_air.hpp"
-#include "../tests/fixtures/tri_fw_fs_air.hpp"
-#include "../tests/fixtures/tri_hc_fs_air.hpp"
-#include "../tests/fixtures/tri_hcolor_vs_air.hpp"
-#include "../tests/fixtures/tri_hcolor_fs_air.hpp"
-#include "../tests/fixtures/tri_tex31_fs_air.hpp"
-#include "../tests/fixtures/tri_mrt1_fs_air.hpp"
-#include "../tests/fixtures/tri_pos_vs_air.hpp"
-#include "../tests/fixtures/tri_upos_vs_air.hpp"
-#include "../tests/fixtures/tri_dpos_vs_air.hpp"
-#include "../tests/fixtures/tri_ctex_fs_air.hpp"
-#include "../tests/fixtures/tri_ctex_fs_bc.hpp"
-#include "../tests/fixtures/tri_flat_fs_bc.hpp"
-#include "../tests/fixtures/tri_flat_vs_air.hpp"
-#include "../tests/fixtures/tri_flat_vs_bc.hpp"
+#include "core/command.hpp"
+#include "compiler/compiler.hpp"
+#include "core/metallib.hpp"
+#include "core/texture.hpp"
+#include "tests/fixtures/end_only.hpp"
+#include "tests/fixtures/fill_id.hpp"
+#include "tests/fixtures/fill_id_air.hpp"
+#include "tests/fixtures/chain160_air.hpp"
+#include "tests/fixtures/chain220_air.hpp"
+#include "tests/fixtures/long_chain_air.hpp"
+#include "tests/fixtures/fill_id_bc.hpp"
+#include "tests/fixtures/clz_id_bc.hpp"
+#include "tests/fixtures/bytes_id_bc.hpp"
+#include "tests/fixtures/uniform_id_bc.hpp"
+#include "tests/fixtures/pack_id_bc.hpp"
+#include "tests/fixtures/undef_phi_id_bc.hpp"
+#include "tests/fixtures/ballot_id_bc.hpp"
+#include "tests/fixtures/width_id_bc.hpp"
+#include "tests/fixtures/depth_fs_bc.hpp"
+#include "tests/fixtures/dual_fs_bc.hpp"
+#include "tests/fixtures/tri_pos_vs_bc.hpp"
+#include "tests/fixtures/tex_copy_air.hpp"
+#include "tests/fixtures/tex_copy_bc.hpp"
+#include "tests/fixtures/tex_fill_air.hpp"
+#include "tests/fixtures/tex_fill_bc.hpp"
+#include "tests/fixtures/tex_fill_h_air.hpp"
+#include "tests/fixtures/tex_fill_h_bc.hpp"
+#include "tests/fixtures/tex_fill_arr_air.hpp"
+#include "tests/fixtures/tex_fill_3d_air.hpp"
+#include "tests/fixtures/pvt_fill_air.hpp"
+#include "tests/fixtures/tg_arg_air.hpp"
+#include "tests/fixtures/ptr_phi_air.hpp"
+#include "tests/fixtures/tex_sample_wide_air.hpp"
+#include "tests/fixtures/argbuf_res_bc.hpp"
+#include "tests/fixtures/tex_sample_gid_air.hpp"
+#include "tests/fixtures/tex_sample_gid_bc.hpp"
+#include "tests/fixtures/tex_col16_bc.hpp"
+#include "tests/fixtures/tri_color_fs_air.hpp"
+#include "tests/fixtures/tri_color_fs_bc.hpp"
+#include "tests/fixtures/tri_color_vs_air.hpp"
+#include "tests/fixtures/tri_color_vs_bc.hpp"
+#include "tests/fixtures/tri_flat_fs_air.hpp"
+#include "tests/fixtures/tri_cflat_fs_air.hpp"
+#include "tests/fixtures/tri_attr_vs_air.hpp"
+#include "tests/fixtures/tri_tex_fs_air.hpp"
+#include "tests/fixtures/tri_null_fs_air.hpp"
+#include "tests/fixtures/tri_mrt_fs_air.hpp"
+#include "tests/fixtures/tri_fb_fs_air.hpp"
+#include "tests/fixtures/tri_base_vs_air.hpp"
+#include "tests/fixtures/tri_pvt_fs_air.hpp"
+#include "tests/fixtures/chain_fs_air.hpp"
+#include "tests/fixtures/tri_tex3d_fs_air.hpp"
+#include "tests/fixtures/tri_tex2da_fs_air.hpp"
+#include "tests/fixtures/tri_pntc_fs_air.hpp"
+#include "tests/fixtures/tri_pt_vs_air.hpp"
+#include "tests/fixtures/tri_vtex_vs_air.hpp"
+#include "tests/fixtures/tri_shadow_fs_air.hpp"
+#include "tests/fixtures/tri_arr_vs_air.hpp"
+#include "tests/fixtures/tri_ms_fs_air.hpp"
+#include "tests/fixtures/tri_cube_fs_air.hpp"
+#include "tests/fixtures/tri_cuba_fs_air.hpp"
+#include "tests/fixtures/tri_tex1da_fs_air.hpp"
+#include "tests/fixtures/tri_tex1d_fs_air.hpp"
+#include "tests/fixtures/tri_half_fs_air.hpp"
+#include "tests/fixtures/tri_tex39_fs_air.hpp"
+#include "tests/fixtures/tri_fw_fs_air.hpp"
+#include "tests/fixtures/tri_hc_fs_air.hpp"
+#include "tests/fixtures/tri_hcolor_vs_air.hpp"
+#include "tests/fixtures/tri_hcolor_fs_air.hpp"
+#include "tests/fixtures/tri_tex31_fs_air.hpp"
+#include "tests/fixtures/tri_mrt1_fs_air.hpp"
+#include "tests/fixtures/tri_pos_vs_air.hpp"
+#include "tests/fixtures/tri_upos_vs_air.hpp"
+#include "tests/fixtures/tri_dpos_vs_air.hpp"
+#include "tests/fixtures/tri_ctex_fs_air.hpp"
+#include "tests/fixtures/tri_ctex_fs_bc.hpp"
+#include "tests/fixtures/tri_flat_fs_bc.hpp"
+#include "tests/fixtures/tri_flat_vs_air.hpp"
+#include "tests/fixtures/tri_flat_vs_bc.hpp"
+#include "tests/fixtures/tri_fb_fs_bc.hpp"
 
-using namespace hakios::metal;
+using namespace gpu::engine;
 
 static int failures = 0;
 
@@ -128,7 +129,7 @@ static uint32_t canaryFor(uint32_t words, uint32_t c) {
 }
 
 // What a buffer holds after a dispatch, against the kernel's answer for WRITTEN words and the canary beyond them
-// tools/kernels/gen-long-chain.py's chain on the processor: STEPS steps of v = rotl((v ^ X) * M, R) from gid ^ c
+// tests/shaders/gen-long-chain.py's chain on the processor: STEPS steps of v = rotl((v ^ X) * M, R) from gid ^ c
 uint32_t long_chain_reference(uint32_t gid, uint32_t c, unsigned steps) {
     uint32_t v = gid ^ c;
     for (unsigned i = 0; i < steps; i++) {
@@ -366,21 +367,261 @@ static bool compareStage(const Stage& a, const Stage& b) {
            a.sampleMaskRegid == b.sampleMaskRegid && a.stencilRefRegid == b.stencilRefRegid && a.writesPos == b.writesPos &&
            a.writesSmask == b.writesSmask && a.writesStencilref == b.writesStencilref && a.dualSrcBlend == b.dualSrcBlend && a.hasKill == b.hasKill &&
            a.perSamp == b.perSamp && a.readsPrimid == b.readsPrimid && a.fbRead == b.fbRead && a.needPixlod == b.needPixlod &&
-           a.needFullQuad == b.needFullQuad && a.numSamplerPrefetch == b.numSamplerPrefetch;
+           a.needFullQuad == b.needFullQuad && a.numSamplerPrefetch == b.numSamplerPrefetch && a.earlyTests == b.earlyTests;
 }
 
 static const char* dimName(uint8_t dim) {
     return dim == kTexDim1D ? "1D" : dim == kTexDim2D ? "2D" : dim == kTexDim3D ? "3D" : dim == kTexDimCube ? "cube" : "undeclared";
 }
 
+
+// --msaa-gmem: a multisample pass as Maps draws it -- a 828 x 1792 4x BGRA8 target cleared, a 4x Depth32Float_Stencil8 one
+// cleared and never stored, resolved as the pass ends into a 1x BGRA8 texture -- drawn once in sysmem (the samples in
+// memory, the 2D engine's resolve after it) and once in tiles (the samples, depth and stencil in the bins, the store's
+// event blit resolving). Twenty-four triangles of their own depths and colours under Less + write, a framebuffer fetch
+// over a part of the screen that crosses the tiles (tri_fb_fs compiled for 4 samples: each sample's channels turned),
+// then four more triangles. The two resolved pictures must agree: to the byte where the two resolves round alike, at most
+// 1 apart where they do not. The twin: the tiles without the depth test differ in many pixels -- so agreeing says the
+// depth was tested in the bins. Then each mode's GPU time.
+static void msaaGmemProbe(Gpu& gpu, CommandQueue& queue, bool srgb = false) {
+    const uint32_t W = 828, H = 1792, N = 28;
+    std::string why;
+    TextureDesc cd;
+    cd.type = TextureType::k2DMultisample;
+    cd.samples = 4;
+    cd.format = srgb ? PixelFormat::kBGRA8UnormSrgb : PixelFormat::kBGRA8Unorm;
+    cd.width = W;
+    cd.height = H;
+    cd.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    TextureDesc dd = cd;
+    dd.format = PixelFormat::kDepth32FloatStencil8;
+    dd.usage = kTextureUsageRenderTarget;
+    TextureDesc od;
+    od.format = cd.format;
+    od.width = W;
+    od.height = H;
+    od.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto ms = Texture::make(gpu, cd, &why);
+    auto msd = ms ? Texture::make(gpu, dd, &why) : nullptr;
+    auto out = msd ? Texture::make(gpu, od, &why) : nullptr;
+    auto vb = out ? newBuffer(gpu, N * 3 * 32, &why) : nullptr;
+    if (vb == nullptr) {
+        report(false, "msaa gmem: the 4x colour, the 4x depth, the resolve texture, the vertices: " + why);
+        return;
+    }
+    {
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> pos(-1.2f, 1.2f), z(0.05f, 0.95f), c(0.0f, 1.0f);
+        auto* f = static_cast<float*>(vb->contents());
+        for (uint32_t t = 0; t < N; t++) {
+            const float colour[4] = {c(rng), c(rng), c(rng), 1.0f};
+            for (uint32_t v = 0; v < 3; v++) {
+                const float vert[8] = {pos(rng), pos(rng), z(rng), 1.0f, colour[0], colour[1], colour[2], colour[3]};
+                memcpy(f + 8 * (3 * t + v), vert, 32);
+            }
+        }
+    }
+    Program depthProg{kernels::tri_pos_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_pos"};
+    depthProg.vertexDescriptor.attributes[0] = VertexAttribute{VertexFormat::kFloat4, 0, 0};
+    depthProg.vertexDescriptor.attributes[1] = VertexAttribute{VertexFormat::kFloat4, 16, 0};
+    depthProg.vertexDescriptor.layouts[0] = VertexLayout{32, VertexStep::kPerVertex, 1};
+    depthProg.samples = 4;
+    if (!hasCompiler()) {
+        report(false, "msaa gmem: no compiler in this probe (make ios MESA=1): the fetch is compiled here for 4 samples");
+        return;
+    }
+    std::shared_ptr<CompiledStage> fvs = compileStage(kernels::tri_flat_vs_bc, kernels::tri_flat_vs_bc_size, &why);
+    std::shared_ptr<CompiledStage> ffs = fvs ? compileStage(kernels::tri_fb_fs_bc, kernels::tri_fb_fs_bc_size, &why, {}, 0, nullptr, 4) : nullptr;
+    auto fprog = ffs ? linkProgram(fvs, ffs, cd.format, &why) : nullptr;
+    if (fprog == nullptr) {
+        report(false, "msaa gmem: tri_flat_vs + tri_fb_fs for 4 samples: " + why);
+        return;
+    }
+    Program fetch = fprog->program;
+    fetch.samples = 4;
+    const Viewport whole{0, 0, double(W), double(H), 0, 1};
+    // SPLIT: the pass in two, the first storing its samples (Store, no resolve) and the second loading them (Load) and
+    // resolving -- the event blit's multisample store and load against the memory sysmem draws into. STENCIL: the
+    // first eight triangles write their reference (Replace, Always) and the last four draw where the stencil equals it.
+    bool split = false, stencil = false;
+    auto run = [&](bool gmem, bool depthTest, unsigned* tiles, unsigned* gmemPasses, double* us) -> std::vector<uint8_t> {
+        fillBo(*out, 0x5a5a5a5au);
+        auto c = queue.commandBuffer();
+        c->setGmem(gmem);
+        c->setProfile(true);
+        RenderPass rp;
+        rp.color0 = ms.get();
+        rp.load = LoadAction::kClear;
+        rp.clearColor[0] = 0.25, rp.clearColor[1] = 0.5, rp.clearColor[2] = 0.75, rp.clearColor[3] = 1.0;
+        rp.store = StoreAction::kDontCare;
+        rp.resolve = out.get();
+        rp.depth = msd.get();
+        rp.depthLoad = LoadAction::kClear;
+        rp.depthStore = StoreAction::kDontCare;
+        rp.clearDepth = 1.0;
+        rp.stencil = msd.get();
+        rp.stencilLoad = LoadAction::kClear;
+        rp.stencilStore = StoreAction::kDontCare;
+        Bindings vsb;
+        vsb.buffers = {Binding{vb.get(), 0}};
+        bool ok = true;
+        auto tri = [&](uint32_t t) {
+            Draw d;
+            d.vertexStart = 3 * t;
+            d.vertexCount = 3;
+            d.viewport = whole;
+            if (depthTest) d.depth = DepthState{1, true};
+            if (stencil && (t < 8 || t + 4 >= N)) {
+                d.stencil.enabled = true;
+                d.stencil.front = t < 8 ? StencilFace{7, 0, 0, 2, 0xff, 0xff} : StencilFace{2, 0, 0, 0, 0xff, 0xff};   // Always/Replace, then Equal/Keep
+                d.stencil.back = d.stencil.front;
+                d.stencil.frontReference = d.stencil.backReference = 0x33;
+            }
+            ok = ok && c->draw(depthProg, rp, d, vsb, Bindings{});
+            rp.load = rp.depthLoad = rp.stencilLoad = LoadAction::kLoad;   // (the Clear spent by the first draw, as the plug-in spends it)
+        };
+        if (split) {
+            // (the first part keeps its samples and resolves nothing; the depth is not tested in this case, and is cleared
+            // anew by the second, so that both halves are drawn in tiles)
+            rp.store = StoreAction::kStore;
+            rp.resolve = nullptr;
+        }
+        unsigned firstHalf = 0;
+        for (uint32_t t = 0; t + 4 < N; t++) tri(t);
+        if (split) {
+            c->commit();
+            c->waitUntilCompleted();
+            if (c->status() != CommandBuffer::kCompleted) {
+                report(false, std::string("msaa gmem: the first half (") + (gmem ? "tiles" : "sysmem") + ") did not complete: " + c->error());
+                return {};
+            }
+            firstHalf = c->counts().gmemPasses;
+            c = queue.commandBuffer();
+            c->setGmem(gmem);
+            c->setProfile(true);
+            rp.store = StoreAction::kDontCare;
+            rp.resolve = out.get();
+            rp.depthLoad = rp.stencilLoad = LoadAction::kClear;
+        }
+        {
+            Draw d;
+            d.vertexCount = 6;
+            d.viewport = Viewport{100, 300, 600, 1000, 0, 1};
+            ok = ok && c->draw(fetch, rp, d, Bindings{}, Bindings{});
+            rp.load = rp.depthLoad = rp.stencilLoad = LoadAction::kLoad;   // (its Clears spent, as the plug-in spends them)
+        }
+        for (uint32_t t = N - 4; t < N; t++) tri(t);
+        if (!ok) {
+            report(false, std::string("msaa gmem: a draw refused (") + (gmem ? "tiles" : "sysmem") + "): " + c->error());
+            return {};
+        }
+        c->commit();
+        c->waitUntilCompleted();
+        if (c->status() != CommandBuffer::kCompleted) {
+            report(false, std::string("msaa gmem: the command buffer (") + (gmem ? "tiles" : "sysmem") + ") did not complete: " + c->error());
+            return {};
+        }
+        *tiles = c->counts().tiles;
+        *gmemPasses = c->counts().gmemPasses + firstHalf;
+        *us = gpuUs(*c);
+        return textureBo(*out);
+    };
+    auto compare = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint64_t* past1, uint32_t* worst, std::string* first) {
+        uint64_t n = 0;
+        *past1 = 0;
+        *worst = 0;
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                const uint8_t* p = a.data() + y * out->bytesPerRow() + x * 4ull;
+                const uint8_t* q = b.data() + y * out->bytesPerRow() + x * 4ull;
+                if (memcmp(p, q, 4) == 0) continue;
+                n++;
+                uint32_t d = 0;
+                for (int k = 0; k < 4; k++) d = std::max<uint32_t>(d, uint32_t(std::abs(int(p[k]) - int(q[k]))));
+                *worst = std::max(*worst, d);
+                if (d > 1) {
+                    (*past1)++;
+                    if (first->empty()) {
+                        uint32_t pw, qw;
+                        memcpy(&pw, p, 4);
+                        memcpy(&qw, q, 4);
+                        *first = "; the first past 1 at (" + std::to_string(x) + "," + std::to_string(y) + "): sysmem " + hex8(pw) + ", tiles " + hex8(qw);
+                    }
+                }
+            }
+        return n;
+    };
+    unsigned st = 0, sg = 0, gt = 0, gg = 0, tt = 0, tg = 0;
+    double sus = 0, gus = 0, tus = 0;
+    const std::vector<uint8_t> sys = run(false, true, &st, &sg, &sus), tiles = run(true, true, &gt, &gg, &gus), twin = run(true, false, &tt, &tg, &tus);
+    if (sys.empty() || tiles.empty() || twin.empty()) return;
+    if (srgb) {
+        // (sRGB: only how far the two resolves are apart -- the event blit and the 2D engine may average differently)
+        uint64_t past = 0;
+        uint32_t worst = 0;
+        std::string first;
+        const uint64_t off = compare(sys, tiles, &past, &worst, &first);
+        std::printf("probe: (msaa gmem, BGRA8 sRGB: %llu pixels differ from sysmem, %llu by more than 1, worst %u%s)\n", (unsigned long long)off,
+                    (unsigned long long)past, worst, first.c_str());
+        return;
+    }
+    uint64_t past1 = 0, twinPast = 0;
+    uint32_t worst = 0, twinWorst = 0;
+    std::string first, twinFirst;
+    const uint64_t off = compare(sys, tiles, &past1, &worst, &first);
+    const uint64_t twinOff = compare(sys, twin, &twinPast, &twinWorst, &twinFirst);
+    uint64_t changed = 0;
+    for (uint32_t y = 0; y < H; y++)
+        for (uint32_t x = 0; x < W; x++) changed += memcmp(sys.data() + y * out->bytesPerRow() + x * 4ull, "\x40\x80\xbf\xff", 4) != 0 &&
+                                                   memcmp(sys.data() + y * out->bytesPerRow() + x * 4ull, "\xbf\x80\x40\xff", 4) != 0;
+    report(sg == 0 && gg == 1 && gt > 1 && past1 == 0 && changed > 100000,
+           "msaa gmem: 828x1792 4x BGRA8 + 4x D32S8, 28 depth-tested triangles and a 4x fetch, resolved; in " + std::to_string(gt) + " tiles " +
+               std::to_string(off) + " pixels differ from sysmem, " + std::to_string(past1) + " by more than 1 (worst " + std::to_string(worst) + ")" + first +
+               "; " + std::to_string(changed) + " pixels drawn over the clear");
+    report(twinPast > 10000, "msaa gmem, the twin: the tiles without the depth test differ from sysmem in " + std::to_string(twinPast) + " pixels by more than 1 (must be many)");
+    // the stencil tested in the bins, and the samples stored by one pass and loaded by the next
+    for (int k = 0; k < 2; k++) {
+        stencil = k == 0;
+        split = k == 1;
+        unsigned a = 0, b = 0, c2 = 0, d2 = 0;
+        double u1 = 0, u2 = 0;
+        const std::vector<uint8_t> s2 = run(false, k == 0, &a, &b, &u1), g2 = run(true, k == 0, &c2, &d2, &u2);
+        stencil = split = false;
+        if (s2.empty() || g2.empty()) continue;
+        uint64_t p2 = 0, vsClear = 0;
+        uint32_t w2 = 0;
+        std::string f2;
+        const uint64_t o2 = compare(s2, g2, &p2, &w2, &f2);
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) vsClear += memcmp(s2.data() + y * out->bytesPerRow() + x * 4ull, sys.data() + y * out->bytesPerRow() + x * 4ull, 4) != 0;
+        // (split: both halves in tiles, the second's load the first's stored samples; the stencil case must differ from the
+        // plain one where the last four triangles failed the test)
+        report(p2 == 0 && (k == 1 ? (d2 == 2) : (d2 == 1 && vsClear > 1000)),
+               std::string("msaa gmem, ") + (k == 0 ? "a stencil written then tested" : "two passes, the samples stored then loaded") + ": " + std::to_string(o2) +
+                   " pixels differ from sysmem, " + std::to_string(p2) + " by more than 1 (worst " + std::to_string(w2) + ")" + f2 + "; passes in tiles " +
+                   std::to_string(d2) + (k == 0 ? "; " + std::to_string(vsClear) + " pixels differ from the run without the stencil" : ""));
+    }
+    // the cost of each: the best of three
+    for (int k = 0; k < 2; k++) {
+        double s2 = 0, g2 = 0;
+        unsigned a = 0, b = 0;
+        run(false, true, &a, &b, &s2);
+        run(true, true, &a, &b, &g2);
+        sus = std::min(sus, s2);
+        gus = std::min(gus, g2);
+    }
+    std::printf("probe: (msaa gmem: the pass took the GPU %.0f us in sysmem with its resolve, %.0f us in %u tiles)\n", sus, gus, gt);
+}
+
 int main(int argc, char** argv) {
-    bool recover = false, bisect = false, binTrace = false;
+    bool recover = false, bisect = false, binTrace = false, msaaGmem = false;
     compute::Options chosen;   // what the dispatches of stage 5 are encoded with
     std::vector<std::pair<std::string, std::string>> metallibs;   // --metallib FILE FUNCTION: a kernel of the phone's own image
     for (int i = 1; i < argc; i++) {
         recover = recover || strcmp(argv[i], "--recover") == 0;
         bisect = bisect || strcmp(argv[i], "--bisect") == 0;
         binTrace = binTrace || strcmp(argv[i], "--bin-trace") == 0;
+        msaaGmem = msaaGmem || strcmp(argv[i], "--msaa-gmem") == 0;   // (that alone: msaaGmemProbe)
         // --notail: no end-of-dispatch events and waits of our own; the kernel's own CACHE_FLUSH_TS fence closes the
         // submission (28 October: with them every dispatch hung, without them end_only completed in 48 us)
         if (strcmp(argv[i], "--notail") == 0) chosen.tail = false;
@@ -425,6 +666,12 @@ int main(int argc, char** argv) {
     if (queue == nullptr) {
         report(false, "a queue: " + why);
         return 1;
+    }
+    if (msaaGmem) {
+        msaaGmemProbe(gpu, *queue);
+        msaaGmemProbe(gpu, *queue, true);
+        std::printf("probe: %d failed\n", failures);
+        return failures != 0;
     }
 
     // 1. a copy of a megabyte, checked byte for byte and around its edges
@@ -644,7 +891,7 @@ int main(int argc, char** argv) {
                        "control, end_only over 16 groups: " + std::to_string(r.beyondCanary) + " of " + std::to_string(words) + " words canary" +
                            status(*cb, gpu));
             }
-            // 5d. the same kernel compiled from AIR (tools/kernels/fill_id.ll): its threadgroup size comes from the driver
+            // 5d. the same kernel compiled from AIR (tests/shaders/fill_id.ll): its threadgroup size comes from the driver
             // params and c from a constant buffer; the buffer must come out the same as 5b's
             {
                 const uint32_t local[3] = {64, 1, 1};
@@ -1037,7 +1284,7 @@ int main(int argc, char** argv) {
 
             // 7a. tex_fill (kernel K, the fixture or one compiled here) over a W x H texture of FORMAT, GROUPS of LOCAL
             // threads: lane 0 of every covered pixel holds (y * grid.x + x) * K + c -- the kernel's own definition,
-            // tools/kernels/tex_fill.ll, grid.x = groupsX * local.x -- and lanes 1-3 x, y, 0xdead where the format has
+            // tests/shaders/tex_fill.ll, grid.x = groupsX * local.x -- and lanes 1-3 x, y, 0xdead where the format has
             // them; every uncovered pixel and every byte of padding is still the canary. The texture is returned for
             // the Texture::read check.
             auto texFill = [&](const Kernel& k, PixelFormat format, const char* formatName, uint32_t W, uint32_t H, const uint32_t local[3],
@@ -1137,8 +1384,8 @@ int main(int argc, char** argv) {
             // (x/64, y/32, 0.5, 1.0) -- so a right pixel is four IEEE half bit patterns and nothing else. Until 29 October
             // the front end typed every texture write by the call's return type, void, and so as uint: ir3 then emitted
             // stib.b.typed.2d.u16.4 for a half value, and the driver, judging the kernel by that transport type, refused
-            // RGBA16Float for a texture2d<half> (what the plug-in's MetalFaceMask_Clear line hit, logs/011200-run.log).
-            // With the store typed by its value (f16) the halves land: 2048 of 2048 on 29 October (logs/012127-run.log).
+            // RGBA16Float for a texture2d<half> (what the plug-in's MetalFaceMask_Clear line hit).
+            // With the store typed by its value (f16) the halves land: 2048 of 2048 on 29 October.
             // A typed store converts its source as its type says, so a u16 store of half bits would land half(float(bits))
             // -- 1.0h = 0x3c00 read as 15360 -> 0x7380; the second count is of pixels matching that rule, and must be 0.
             {
@@ -1767,7 +2014,7 @@ int main(int argc, char** argv) {
     // 9. the first draw: one triangle, then the pair, then per-vertex colours, into a 64x64 RGBA8Unorm target in sysmem
     // mode. The fake GPU held every one of these streams together; only this says whether the GPU draws them, where, and
     // with which bytes. Each line is its own command buffer (gpu_recover=1: a hang in one hides nothing of an earlier
-    // result), each a comparison against the rule the probe computes from the shaders' own text (tools/kernels/tri_*.ll):
+    // result), each a comparison against the rule the probe computes from the shaders' own text (tests/shaders/tri_*.ll):
     // there is no host reference for a vertex stage (air_run draws its own quad, air-vs-fs.md (e)).
     //   9a. tri_flat, vertices 0..3: the lower-left half of the target, the colour's four bytes exactly; the orientation
     //       line (which half was drawn) decides the sign of GRAS_CL_VPORT_YSCALE, which is reasoning until this runs
@@ -4214,6 +4461,59 @@ int main(int argc, char** argv) {
                 if (!completed(*cb)) break;
             }
         }
+        // 9u3. a fetch after a draw that does not fetch, over what an earlier fetch read: Clear 40 80 bf ff, then a fetch
+        // (80 bf 40 ff everywhere), then tri_flat over it all (20 40 80 ff), then a fetch again, which must read the flat
+        // draw: 40 80 20 ff. A texture unit still holding what the first fetch read gives bf 40 80 ff. Three ways: the
+        // driver's own (raster order for the fetching draws, the barrier before the first one after a draw that does not
+        // fetch); raster order for EVERY draw of the pass and no barrier (turnip's FLUSH_PER_OVERLAP for the subpass,
+        // Options::fbReadOrderAll); and raster order for the fetching draws alone with no barrier (the way SpringBoard's text
+        // was cut: a measurement, not judged).
+        if (t) {
+            const Program fbProg{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+            const Program flatProg{kernels::tri_flat_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_flat"};
+            const uint32_t want = 0xff208040u, stale = 0xff8040bfu;
+            for (int mode = 0; mode < 3; mode++) {
+                fillBo(*t, canary);
+                render::Options o;
+                o.gmem = true;
+                o.fbReadOrdered = true;
+                o.fbReadBarrier = mode == 0;
+                o.fbReadOrderAll = mode == 1;
+                auto cb = queue->commandBuffer();
+                RenderPass rp;
+                rp.color0 = t.get();
+                rp.load = LoadAction::kClear;
+                rp.clearColor[0] = 0.25;
+                rp.clearColor[1] = 0.5;
+                rp.clearColor[2] = 0.75;
+                rp.clearColor[3] = 1.0;
+                bool ok = cb->draw(fbProg, rp, drawOf(0, 6), Bindings{}, Bindings{}, o);
+                rp.load = LoadAction::kLoad;
+                ok = ok && cb->draw(flatProg, rp, drawOf(0, 6), Bindings{}, Bindings{}, o);
+                ok = ok && cb->draw(fbProg, rp, drawOf(0, 6), Bindings{}, Bindings{}, o);
+                cb->commit();
+                cb->waitUntilCompleted();
+                std::vector<uint8_t> bo = textureBo(*t);
+                uint32_t right = 0, staleCount = 0, other = 0;
+                for (uint32_t j = 0; j < H; j++) {
+                    for (uint32_t i = 0; i < W; i++) {
+                        uint32_t px;
+                        memcpy(&px, bo.data() + j * t->bytesPerRow() + uint64_t(i) * 4, 4);
+                        right += px == want;
+                        staleCount += px == stale;
+                        other += px != want && px != stale;
+                    }
+                }
+                const std::string label = std::string("framebuffer fetch after a draw that does not fetch (GMEM, ") +
+                                          (mode == 0 ? "the driver's barrier" : mode == 1 ? "raster order for every draw, no barrier" :
+                                                                                     "raster order for the fetches alone, no barrier: a measurement, not judged") +
+                                          "): " + std::to_string(right) + " read the flat draw (40 80 20 ff), " + std::to_string(staleCount) +
+                                          " the first fetch's (bf 40 80 ff), " + std::to_string(other) + " something else";
+                if (mode == 2) report(ok && completed(*cb), label + status(*cb, gpu));
+                else report(ok && completed(*cb) && right == W * H && cb->counts().gmemPasses != 0, label + status(*cb, gpu));
+                if (!completed(*cb)) break;
+            }
+        }
         // 9v. the formats CoreAnimation asks for next (A8Unorm for every glyph mask: some 350 refusals a boot) and three
         // float ones games use. For each, three measurements, each exact in its own terms:
         //   a Clear to (0.25, 0.5, 0.75, 1), the 2D engine's packing read back as bytes (A8: the alpha alone, 0xff;
@@ -5050,6 +5350,109 @@ int main(int argc, char** argv) {
                             report(have && off == 0, "UBWC: a 1125x2436 RGBA8 picture drawn compressed and linear, then sampled over the screen 4 times: " +
                                                          std::to_string(off) + " pixels differ; linear " + std::to_string(int(us[0])) + " us, compressed " +
                                                          std::to_string(int(us[1])) + " us" + (okAll ? std::string() : " (" + uwhy + ")"));
+                        }
+                        // UBWC render targets (what metal_ubwc_rt=1 makes of CoreAnimation's offscreen ones). The screen's
+                        // coordinates (gt's pattern) copied by the 2D engine into a compressed BGRA8 1125x2436 target and into
+                        // a linear one; over each the five blended triangles of 3g in GMEM (every tile loaded from the target
+                        // and stored back through its flag buffer), binned as CoreAnimation's passes are (metal_gmem_binning=1)
+                        // and not, and in sysmem (the RB writing it compressed), and a Clear and one triangle in the tiles and
+                        // by the 2D engine's fill; each result copied out into linear rows.
+                        // Compressed and linear must agree byte for byte in all five, and the twin -- the compressed GMEM pass
+                        // without its loads -- must not (else agreeing says nothing of the loads). Then what it saves: the
+                        // eight full-screen source-over draws of 3g into each, in GMEM and in sysmem, by the GPU's counter.
+                        {
+                            TextureDesc ud = gd;
+                            std::string rwhy;
+                            auto lin = Texture::make(gpu, ud, &rwhy);
+                            auto outT = Texture::make(gpu, ud, &rwhy);
+                            ud.compressed = true;
+                            auto comp = Texture::make(gpu, ud, &rwhy);
+                            if (comp == nullptr && rwhy.find("this build has none") != std::string::npos) {
+                                std::printf("probe: (no Mesa in this build: UBWC render targets, which take Mesa's layout, were not measured)\n");
+                            } else if (lin == nullptr || comp == nullptr || outT == nullptr) {
+                                report(false, "UBWC render target: three 1125x2436 BGRA8 targets: " + rwhy);
+                            } else {
+                                const render::BlitRect all{0, 0, 1125, 2436};
+                                // KIND 0 the triangles in GMEM, 1 in sysmem, 2 a Clear and a triangle in the tiles, 3 the same
+                                // in sysmem, 4 the triangles in GMEM binned, 5 in GMEM without their loads; what came out,
+                                // copied into outT
+                                auto scene = [&](Texture& t, int kind) -> std::vector<uint8_t> {
+                                    pattern();
+                                    fillBo(*outT, 0xcdcdcdcdu);
+                                    const bool gm = kind != 1 && kind != 3;
+                                    render::Options o;
+                                    o.gmem = gm;
+                                    o.gmemLoad = kind != 5;
+                                    o.gmemBinning = kind == 4;
+                                    auto c = queue->commandBuffer();
+                                    c->setGmem(gm);
+                                    bool ok = c->blit(*gt, 0, all, t, 0, all, false);
+                                    RenderPass rp;
+                                    rp.color0 = &t;
+                                    if (kind == 2 || kind == 3) {
+                                        rp.load = LoadAction::kClear;
+                                        const double cc[4] = {0.25, 0.5, 0.75, 0.6};
+                                        for (int k = 0; k < 4; k++) rp.clearColor[k] = cc[k];
+                                        ok = ok && c->draw(over, rp, drawOf(0, 3, vps[1]), Bindings{}, gfsb, o);
+                                    } else {
+                                        for (const Viewport& vp : vps) ok = ok && c->draw(over, rp, drawOf(0, 3, vp), Bindings{}, gfsb, o);
+                                    }
+                                    ok = ok && c->blit(t, 0, all, *outT, 0, all, false);
+                                    if (!ok) {
+                                        rwhy = c->error();
+                                        return {};
+                                    }
+                                    c->commit();
+                                    c->waitUntilCompleted();
+                                    if (!completed(*c)) {
+                                        rwhy = "scene " + std::to_string(kind) + ": " + c->error();
+                                        return {};
+                                    }
+                                    return textureBo(*outT);
+                                };
+                                static const char* const kScene[5] = {"triangles in GMEM", "triangles in sysmem", "a Clear in the tiles", "a Clear by the fill",
+                                                                      "triangles in GMEM binned"};
+                                std::string line = "UBWC render target, BGRA8 1125x2436, pixels differing from linear:";
+                                bool agree = true;
+                                for (int kind = 0; kind < 5; kind++) {
+                                    const std::vector<uint8_t> a = scene(*lin, kind), b = scene(*comp, kind);
+                                    const uint64_t n = !a.empty() && !b.empty() ? pixelsDiffer(a, b) : ~0ull;
+                                    agree = agree && n == 0;
+                                    line += std::string(kind ? "," : "") + " " + kScene[kind] + " " + (n == ~0ull ? std::string("(not run)") : std::to_string(n));
+                                }
+                                const std::vector<uint8_t> a0 = scene(*lin, 0), twin = scene(*comp, 5);
+                                const uint64_t twinOff = !a0.empty() && !twin.empty() ? pixelsDiffer(a0, twin) : 0;
+                                line += "; the twin without loads " + std::to_string(twinOff) + " (must not be 0)";
+                                report(agree && twinOff != 0, line + (rwhy.empty() ? std::string() : " (" + rwhy + ")"));
+                                // the cost: eight full-screen source-over draws into each, best of three
+                                double cost[2][2] = {{0, 0}, {0, 0}};
+                                bool timed = true;
+                                for (int gm = 0; gm < 2 && timed; gm++) {
+                                    for (int k = 0; k < 2 && timed; k++) {
+                                        double best = 1e30;
+                                        for (int rep = 0; rep < 3 && timed; rep++) {
+                                            auto c = queue->commandBuffer();
+                                            c->setProfile(true);
+                                            c->setGmem(gm != 0);
+                                            render::Options o;
+                                            o.gmem = gm != 0;
+                                            RenderPass rp;
+                                            rp.color0 = k ? comp.get() : lin.get();
+                                            for (int i = 0; i < 8 && timed; i++) timed = c->draw(over, rp, drawOf(0, 3, vps[0]), Bindings{}, gfsb, o);
+                                            if (!timed) break;
+                                            c->commit();
+                                            c->waitUntilCompleted();
+                                            timed = completed(*c);
+                                            if (timed) best = std::min(best, gpuUs(*c));
+                                        }
+                                        cost[gm][k] = best;
+                                    }
+                                }
+                                char text[200];
+                                snprintf(text, sizeof text, "UBWC render target: 8 full-screen source-over draws, sysmem linear %.0f us, compressed %.0f; GMEM linear %.0f, compressed %.0f",
+                                         cost[0][0], cost[0][1], cost[1][0], cost[1][1]);
+                                report(timed, text);
+                            }
                         }
                         // a Clear in the tiles (RB_BLIT_CLEAR_COLOR) against the 2D engine's fill in sysmem: a Clear and one
                         // tri_flat triangle over a 1125 x 2436 target, byte for byte, BGRA8 and RGBA16Float
@@ -6212,7 +6615,7 @@ int main(int argc, char** argv) {
     // over the buffers, textures and samplers its metadata names, each buffer and texture prefilled with a canary. What
     // is known afterwards: whether the front end and ir3 took it, whether the GPU finished it, and which buffers and
     // textures it wrote and how much. What is NOT known: whether the values are right -- there is no reference here
-    // (hakios's kernelref.py has no texture path); that is the next instrument, not this one.
+    // (darwin's kernelref.py has no texture path); that is the next instrument, not this one.
     for (const auto& [path, function] : metallibs) {
         std::string what = function + " of " + path;
         if (!hasCompiler()) {
@@ -6372,7 +6775,7 @@ int main(int argc, char** argv) {
                     changed++;
                 }
             }
-            // FNV-1a over the whole buffer, so that a host reference (tools/air/kernelref.py in hakios) running the same
+            // FNV-1a over the whole buffer, so that a host reference (tools/air/kernelref.py in darwin) running the same
             // kernel through LLVM over the same canary-filled buffers can print the same line and the two be compared
             uint64_t hash = fnv1a(back.data(), back.size() * 4);
             char text[240];

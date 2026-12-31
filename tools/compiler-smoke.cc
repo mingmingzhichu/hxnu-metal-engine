@@ -1,5 +1,5 @@
 // compiler-smoke: does Mesa's compiler link into a program of ours, and does
-// it compile an AIR kernel in-process -- the path src/compiler.cpp takes.
+// it compile an AIR kernel in-process -- the path compiler/compiler.cpp takes.
 //
 // SPDX-License-Identifier: MIT
 //

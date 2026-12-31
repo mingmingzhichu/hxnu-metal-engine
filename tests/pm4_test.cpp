@@ -1,9 +1,9 @@
 // The packet headers against Mesa's: every number here was worked out with Mesa's pm4_pkt4_hdr and pm4_pkt7_hdr
 // (src/freedreno/common/freedreno_pm4.h) and its pm4_odd_parity_bit, and is checked here bit for bit.
-#include "hakios-metal/pm4.hpp"
+#include "adreno/pm4.hpp"
 #include "test.hpp"
 
-using namespace hakios::metal::pm4;
+using namespace gpu::engine::pm4;
 
 namespace {
 // Mesa's own functions, as they are written there, to compare with

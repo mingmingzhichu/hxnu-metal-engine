@@ -2,10 +2,10 @@
 // each of which must be refused with its reason and never read outside the bytes it was given.
 #include <cstring>
 
-#include "hakios-metal/metallib.hpp"
+#include "core/metallib.hpp"
 #include "test.hpp"
 
-using namespace hakios::metal;
+using namespace gpu::engine;
 
 namespace {
 void put16(std::vector<uint8_t>& v, size_t at, uint16_t x) { v[at] = uint8_t(x); v[at + 1] = uint8_t(x >> 8); }

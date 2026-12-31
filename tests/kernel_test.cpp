@@ -10,7 +10,7 @@
 #include <cstring>
 #include <string>
 
-#include "hakios-metal/kernel.hpp"
+#include "core/kernel.hpp"
 #include "test.hpp"
 
 // The same kernel twice: fill_id is the text one, fill_id_air the one ir3
@@ -18,34 +18,34 @@
 #include "fixtures/end_only.hpp"
 #include "fixtures/fill_id.hpp"
 #include "fixtures/fill_id_air.hpp"
-// The texture kernels (tools/kernels/tex_*.ll), one new mechanism each: an
+// The texture kernels (tests/shaders/tex_*.ll), one new mechanism each: an
 // image written through the IBO table, a texture read beside it, a sampler.
 #include "fixtures/tex_copy_air.hpp"
 #include "fixtures/tex_fill_air.hpp"
 #include "fixtures/tex_fill_h_air.hpp"
 #include "fixtures/tex_sample_gid_air.hpp"
-// The render stages (tools/kernels/tri_*.ll): a Stage is a Kernel plus what the 3D registers read (render.hpp)
+// The render stages (tests/shaders/tri_*.ll): a Stage is a Kernel plus what the 3D registers read (render.hpp)
 #include "fixtures/tri_color_fs_air.hpp"
 #include "fixtures/tri_color_vs_air.hpp"
 #include "fixtures/tri_flat_fs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
 
-using hakios::metal::Kernel;
-using hakios::metal::Stage;
-using hakios::metal::KernelTexture;
-namespace kernels = hakios::metal::kernels;
-using hakios::metal::kElemFloat;
-using hakios::metal::kElemInt;
-using hakios::metal::kElemUint;
-using hakios::metal::kMaxTextureSlots;
-using hakios::metal::kNoConstRegid;
-using hakios::metal::kNoRegid;
-using hakios::metal::kTexDim1D;
-using hakios::metal::kTexDim2D;
-using hakios::metal::kTexDimCube;
-using hakios::metal::kTexImage;
-using hakios::metal::kTexNone;
-using hakios::metal::kTexSampled;
+using gpu::engine::Kernel;
+using gpu::engine::Stage;
+using gpu::engine::KernelTexture;
+namespace kernels = gpu::engine::kernels;
+using gpu::engine::kElemFloat;
+using gpu::engine::kElemInt;
+using gpu::engine::kElemUint;
+using gpu::engine::kMaxTextureSlots;
+using gpu::engine::kNoConstRegid;
+using gpu::engine::kNoRegid;
+using gpu::engine::kTexDim1D;
+using gpu::engine::kTexDim2D;
+using gpu::engine::kTexDimCube;
+using gpu::engine::kTexImage;
+using gpu::engine::kTexNone;
+using gpu::engine::kTexSampled;
 
 namespace {
 
@@ -102,7 +102,7 @@ std::string textureFieldsConsistent(const Kernel& k) {
         return "numTextureSlots is " + std::to_string(k.numTextureSlots) + " but the highest sampled slot is " +
                (anySampled ? std::to_string(highestSampled) : std::string("none"));
     }
-    if (k.samplerMask >> kMaxTextureSlots) return "samplerMask " + hex(k.samplerMask) + " names a sampler at or past slot " + std::to_string(kMaxTextureSlots);
+    if (uint64_t(k.samplerMask) >> kMaxTextureSlots) return "samplerMask " + hex(k.samplerMask) + " names a sampler at or past slot " + std::to_string(kMaxTextureSlots);
     if (k.samplerMask && !anySampled) return "samplerMask " + hex(k.samplerMask) + " names a sampler but no texture slot is sampled";
     // ir3's num_samp = last DECLARED texture + 1 + num_images (ir3_compiler_nir.c), never below the slots the code samples
     if (k.numSamp < k.numTextureSlots) return "numSamp " + std::to_string(k.numSamp) + " is below numTextureSlots " + std::to_string(k.numTextureSlots);
@@ -149,8 +149,8 @@ void checkInvariants(const Kernel& k) {
     CHECK(k.maxHalfReg >= -1);
     // gen 6: ir3 compiles everything for the merged register file
     CHECK(k.mergedRegs);
-    CHECK(k.numUboRanges <= hakios::metal::kMaxUboRanges);
-    CHECK(k.numBufs <= hakios::metal::kMaxBufs);
+    CHECK(k.numUboRanges <= gpu::engine::kMaxUboRanges);
+    CHECK(k.numBufs <= gpu::engine::kMaxBufs);
     // the constants the kernel carries all fit in constlen
     if (k.numImmediates > 0) {
         CHECK(k.immediates != nullptr);
@@ -398,8 +398,8 @@ TEST(texture_fields_refuse_mutations) {
     k.textures[1].read = 0;
     expectRefusal(textureFieldsConsistent(k), "texture slot 1 is declared but neither read nor written");
     k = kernels::tex_copy_air;
-    k.numTextureSlots = 17;
-    expectRefusal(textureFieldsConsistent(k), "numTextureSlots 17 exceeds the 16 slots");
+    k.numTextureSlots = 33;
+    expectRefusal(textureFieldsConsistent(k), "numTextureSlots 33 exceeds the 32 slots");
     k = kernels::tex_fill_air;
     k.samplerMask = 1;
     expectRefusal(textureFieldsConsistent(k), "samplerMask 0x1 names a sampler but no texture slot is sampled");
@@ -430,9 +430,7 @@ TEST(texture_fields_refuse_mutations) {
     k = kernels::tex_sample_gid_air;
     k.textures[0].write = 1;
     expectRefusal(textureFieldsConsistent(k), "texture slot 0 is sampled but written (only an image is)");
-    k = kernels::tex_sample_gid_air;
-    k.samplerMask = 1u << 16;
-    expectRefusal(textureFieldsConsistent(k), "samplerMask 0x10000 names a sampler at or past slot 16");
+    // (a sampler past the tables cannot be named any more: the mask is 32 bits and a kernel's tables hold 32)
     // and the unchanged fixtures pass
     expectRefusal(textureFieldsConsistent(kernels::tex_copy_air), "");
     expectRefusal(textureFieldsConsistent(kernels::tex_fill_air), "");
