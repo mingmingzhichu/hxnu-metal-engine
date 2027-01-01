@@ -25,7 +25,15 @@ SDK=${DARWIN_SDK:-${THEOS:-}/sdks/iPhoneOS16.5.sdk}
 # Linked by ld64 (theos' cctools, or DARWIN_LD), as arm64e. Without it by LLVM's ld64.lld, which cannot link arm64e
 # code dyld accepts: then the code is built for arm64 with chained fixups and its header named arm64e afterwards
 DARWIN_LD=${DARWIN_LD:-${THEOS:-}/toolchain/linux/iphone/bin/ld}
-if [ -x "$DARWIN_LD" ]; then
+IOS_ARCH=${IOS_ARCH:-arm64e}
+if [ "$IOS_ARCH" = arm64 ]; then
+	if [ -x "$DARWIN_LD" ]; then
+		DYN="xnu-clang -arch arm64 -isysroot $SDK -I$REPO/bsd/sys -O1 -mios-version-min=16.0 --ld-path=$DARWIN_LD"
+	else
+		DYN="xnu-clang -arch arm64 -isysroot $SDK -I$REPO/bsd/sys -O1 -mios-version-min=16.0 -Wl,-fixup_chains"
+	fi
+	DARWIN_LLD=0
+elif [ -x "$DARWIN_LD" ]; then
 	DYN="xnu-clang -arch arm64e -isysroot $SDK -I$REPO/bsd/sys -O1 -mios-version-min=16.0 --ld-path=$DARWIN_LD"
 	DARWIN_LLD=0
 else
@@ -57,8 +65,13 @@ if struct.unpack("<III", h) == (0xfeedfacf, 0x0100000c, 0):
 	"$PACSTRIP" macho "$1" "$1.strip" > /dev/null || { echo "pacstrip refused $1: not an arm64e Mach-O" >&2; exit 1; }
 	mv "$1.strip" "$1"
 }
-export IOS_ARCH=arm64e
+export IOS_ARCH
 mkdir -p "$OBJ"
+if [ -f "$M/out/ios/.arch" ] && [ "$(cat "$M/out/ios/.arch")" != "$IOS_ARCH" ]; then
+	rm -rf "$M/out/ios"
+fi
+mkdir -p "$M/out/ios"
+echo "$IOS_ARCH" > "$M/out/ios/.arch"
 "$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
 case ${CACHE_BUILD:-} in
 *[!0-9a-f]*) echo "CACHE_BUILD=$CACHE_BUILD: hex digits are what a key is" >&2; exit 1 ;;
@@ -86,7 +99,9 @@ for pid in "${pids[@]}"; do wait "$pid"; done           # (set -e: the first tha
 # shellcheck disable=SC2086  # (DYN and MESA_LIBS are lists of words)
 $DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
 	-o "$OBJ/Gpu" "$PARTS"/*.o "$M/out/ios/libgpu.a" $MESA_LIBS -lc++
-pac_strip "$OBJ/Gpu"
+if [ "$IOS_ARCH" = arm64e ]; then
+	pac_strip "$OBJ/Gpu"
+fi
 "$LDID" -S "$OBJ/Gpu"
 SIZE=$(wc -c < "$OBJ/Gpu" | tr -d " ")    # (stat differs between a Mac's and GNU's, and either may come first)
 echo "  Gpu: $(file -b "$OBJ/Gpu" | cut -c1-60), $SIZE bytes"

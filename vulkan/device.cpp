@@ -4,6 +4,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
+#include <vector>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 #include "core/refusal.hpp"
 #include "cpu/cpu.hpp"
@@ -36,6 +41,127 @@ uint64_t fingerprint(const Kernel& k, const ShaderOptions& o) {
     return h;
 }
 
+#ifdef __APPLE__
+struct SurfaceSeedApi {
+    void* (*lookup)(uint32_t) = nullptr;
+    uint32_t (*getSeed)(const void*) = nullptr;
+    void (*release)(const void*) = nullptr;
+    bool ok = false;
+};
+
+const SurfaceSeedApi& surfaceSeedApi() {
+    static const SurfaceSeedApi api = [] {
+        SurfaceSeedApi a;
+        void* io = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
+        void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+        if (io != nullptr && cf != nullptr) {
+            a.lookup = reinterpret_cast<void* (*)(uint32_t)>(dlsym(io, "IOSurfaceLookup"));
+            a.getSeed = reinterpret_cast<uint32_t (*)(const void*)>(dlsym(io, "IOSurfaceGetSeed"));
+            a.release = reinterpret_cast<void (*)(const void*)>(dlsym(cf, "CFRelease"));
+            a.ok = a.lookup != nullptr && a.getSeed != nullptr && a.release != nullptr;
+        }
+        return a;
+    }();
+    return api;
+}
+#endif
+
+struct SurfacePartSeed {
+    bool valid = false;
+    uint32_t seed = 0;
+    uint64_t gen = 0;
+};
+struct SurfaceState {
+    void* surface = nullptr;
+    std::vector<SurfacePartSeed> parts;
+};
+std::mutex gSurfaceLock;
+std::unordered_map<const Image*, SurfaceState> gSurfaces;
+
+void registerSurfaceImage(const Image* img, uint32_t surfaceId, size_t parts) {
+#ifdef __APPLE__
+    const SurfaceSeedApi& api = surfaceSeedApi();
+    if (!api.ok || surfaceId == 0) return;
+    void* s = api.lookup(surfaceId);
+    if (s == nullptr) return;
+    std::lock_guard<std::mutex> g(gSurfaceLock);
+    gSurfaces[img] = SurfaceState{s, std::vector<SurfacePartSeed>(parts)};
+#else
+    (void)img, (void)surfaceId, (void)parts;
+#endif
+}
+
+void unregisterSurfaceImage(const Image* img) {
+    void* s = nullptr;
+    {
+        std::lock_guard<std::mutex> g(gSurfaceLock);
+        const auto it = gSurfaces.find(img);
+        if (it == gSurfaces.end()) return;
+        s = it->second.surface;
+        gSurfaces.erase(it);
+    }
+#ifdef __APPLE__
+    if (s != nullptr) surfaceSeedApi().release(s);
+#else
+    (void)s;
+#endif
+}
+
+bool surfaceMatchesSeed(const Image* img, uint32_t part) {
+#ifdef __APPLE__
+    std::lock_guard<std::mutex> g(gSurfaceLock);
+    const auto it = gSurfaces.find(img);
+    if (it == gSurfaces.end() || it->second.surface == nullptr || part >= it->second.parts.size()) return false;
+    const SurfacePartSeed& p = it->second.parts[part];
+    return p.valid && p.seed == surfaceSeedApi().getSeed(it->second.surface);
+#else
+    (void)img, (void)part;
+    return false;
+#endif
+}
+
+bool captureSurfaceSeed(const Image* img, uint32_t part, uint32_t* seed, uint64_t* gen) {
+#ifdef __APPLE__
+    std::lock_guard<std::mutex> g(gSurfaceLock);
+    const auto it = gSurfaces.find(img);
+    if (it == gSurfaces.end() || it->second.surface == nullptr || part >= it->second.parts.size()) return false;
+    *seed = surfaceSeedApi().getSeed(it->second.surface);
+    *gen = it->second.parts[part].gen;
+    return true;
+#else
+    (void)img, (void)part, (void)seed, (void)gen;
+    return false;
+#endif
+}
+
+void commitSurfaceSeed(const Image* img, uint32_t part, uint32_t seed, uint64_t gen, bool requireSameNow) {
+#ifdef __APPLE__
+    std::lock_guard<std::mutex> g(gSurfaceLock);
+    const auto it = gSurfaces.find(img);
+    if (it == gSurfaces.end() || it->second.surface == nullptr || part >= it->second.parts.size()) return;
+    SurfacePartSeed& p = it->second.parts[part];
+    if (p.gen != gen) return;
+    if (requireSameNow && surfaceSeedApi().getSeed(it->second.surface) != seed) return;
+    p.valid = true;
+    p.seed = seed;
+#else
+    (void)img, (void)part, (void)seed, (void)gen, (void)requireSameNow;
+#endif
+}
+
+void invalidateSurfaceParts(const Image* img, uint32_t level, uint32_t slice, uint32_t slices) {
+    std::lock_guard<std::mutex> g(gSurfaceLock);
+    const auto it = gSurfaces.find(img);
+    if (it == gSurfaces.end()) return;
+    for (uint32_t z = slice; z < slice + slices && z < img->slices(); z++) {
+        const uint32_t idx = img->part(level, z);
+        if (idx < it->second.parts.size()) {
+            it->second.parts[idx].valid = false;
+            it->second.parts[idx].gen++;
+        }
+    }
+}
+
 }  // namespace
 
 // --- images ---------------------------------------------------------------------------------------------------------------------
@@ -59,6 +185,7 @@ Image::Image(Device& device, const Texture& t, uint32_t id, uint32_t usage)
         }
     }
     parts_.resize(size_t(t.levels()) * slices_);
+    if (surface_) registerSurfaceImage(this, t.surface(), parts_.size());
     if (t.samples() == 1) {
         for (uint32_t l = 0; l < t.levels(); l++) {
             for (uint32_t s = 0; s < slices_; s++) parts_[part(l, s)].rects.push_back(whole(l));
@@ -66,6 +193,7 @@ Image::Image(Device& device, const Texture& t, uint32_t id, uint32_t usage)
     }
 }
 Image::~Image() {
+    if (surface_) unregisterSurfaceImage(this);
     device_.letGo(id_);
     if (apart_ != nullptr) device_.link_->release(rows_.memory);
 }
@@ -77,7 +205,8 @@ void Image::bring(uint32_t level, uint32_t slice, bool in) const {
     const uint32_t rows = (l.height + f.blockH - 1) / f.blockH;
     const uint8_t* from = (in ? theirs_ : apart_) + at;
     uint8_t* to = (in ? apart_ : theirs_) + at;
-    for (uint32_t y = 0; y < rows; y++) memcpy(to + y * uint64_t(l.pitch), from + y * uint64_t(l.pitch), size_t(row));
+    if (l.pitch == row && rows > 0) memcpy(to, from, size_t(rows) * size_t(row));
+    else for (uint32_t y = 0; y < rows; y++) memcpy(to + y * uint64_t(l.pitch), from + y * uint64_t(l.pitch), size_t(row));
 }
 
 void Image::copy(Stream* s, Op op, uint32_t level, uint32_t slice, const Rect& r) const {
@@ -310,6 +439,13 @@ bool Device::playNow(std::vector<const Stream*> streams, std::string* why) {
 }
 
 bool Device::play(const std::vector<Touched>& touched, const Stream& work, std::string* why) {
+    struct SeedNote {
+        const Image* img;
+        uint32_t part;
+        uint32_t seed;
+        uint64_t gen;
+    };
+    std::vector<SeedNote> readNotes;
     Stream opening, closing;
     {
         std::lock_guard<std::mutex> g(lock_);
@@ -317,13 +453,21 @@ bool Device::play(const std::vector<Touched>& touched, const Stream& work, std::
             Image& i = *t.image;
             for (uint32_t l = 0; l < i.levels(); l++) {
                 for (uint32_t s = 0; s < i.slices(); s++) {
-                    const uint8_t how = t.parts[i.part(l, s)];
+                    const uint32_t idx = i.part(l, s);
+                    const uint8_t how = t.parts[idx];
                     if (how == 0) continue;
-                    Image::Part& p = i.parts_[i.part(l, s)];
+                    Image::Part& p = i.parts_[idx];
                     if (how & kWanted) {
-                        if (i.apart()) i.bring(l, s, true);
-                        if (i.shared()) i.copy(&opening, Op::kUpload, l, s, i.whole(l));
-                        else for (const Rect& r : p.rects) i.copy(&opening, Op::kUpload, l, s, r);
+                        const bool checkSeed = i.shared() && !i.overBuffer() && (how & kWritten) == 0;
+                        if (!checkSeed || !surfaceMatchesSeed(&i, idx)) {
+                            uint32_t snapSeed = 0;
+                            uint64_t snapGen = 0;
+                            const bool track = checkSeed && captureSurfaceSeed(&i, idx, &snapSeed, &snapGen);
+                            if (i.apart()) i.bring(l, s, true);
+                            if (i.shared()) i.copy(&opening, Op::kUpload, l, s, i.whole(l));
+                            else for (const Rect& r : p.rects) i.copy(&opening, Op::kUpload, l, s, r);
+                            if (track) readNotes.push_back(SeedNote{&i, idx, snapSeed, snapGen});
+                        }
                     }
                     p.rects.clear();
                     if ((how & kWritten) == 0) continue;
@@ -333,12 +477,27 @@ bool Device::play(const std::vector<Touched>& touched, const Stream& work, std::
             }
         }
     }
-    if (!playNow({&opening, &work, &closing}, why)) return false;
+    if (!playNow({&opening, &work, &closing}, why)) {
+        for (const Touched& t : touched) {
+            if (!t.image->shared()) continue;
+            for (uint32_t l = 0; l < t.image->levels(); l++) {
+                invalidateSurfaceParts(t.image.get(), l, 0, t.image->slices());
+            }
+        }
+        return false;
+    }
+    for (const SeedNote& n : readNotes) commitSurfaceSeed(n.img, n.part, n.seed, n.gen, false);
     for (const Touched& t : touched) {
         const Image& i = *t.image;
-        for (uint32_t l = 0; i.apart() && l < i.levels(); l++) {
+        for (uint32_t l = 0; l < i.levels(); l++) {
             for (uint32_t s = 0; s < i.slices(); s++) {
-                if (t.parts[i.part(l, s)] & kWritten) i.bring(l, s, false);
+                const uint32_t idx = i.part(l, s);
+                if ((t.parts[idx] & kWritten) == 0) continue;
+                uint32_t preSeed = 0;
+                uint64_t snapGen = 0;
+                const bool track = i.shared() && !i.overBuffer() && captureSurfaceSeed(&i, idx, &preSeed, &snapGen);
+                if (i.apart()) i.bring(l, s, false);
+                if (track) commitSurfaceSeed(&i, idx, preSeed, snapGen, true);
             }
         }
     }
@@ -369,6 +528,7 @@ void Device::textureWritten(const Texture& root, uint32_t level, uint32_t x, uin
     std::lock_guard<std::mutex> g(lock_);
     const auto i = std::static_pointer_cast<Image>(root.twin());
     if (i == nullptr) return;
+    if (i->shared()) invalidateSurfaceParts(i.get(), level, slice, slices);
     const Rect r{x, y, w, h};
     for (uint32_t z = slice; z < slice + slices && z < i->slices(); z++) {
         Image::Part& p = i->parts_[i->part(level, z)];

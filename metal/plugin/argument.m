@@ -230,6 +230,8 @@ HM_REFUSES_OUT_LOUD
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index
 {
 	uint64_t *w = [self darwinSlot:index element:0];
+	/* (read through its id alone at draw time; -useResource: covers a surface that finishes after this) */
+	if ([texture isKindOfClass:[GpuTexture class]]) [(GpuTexture *)texture darwinNoteRead];
 	if (w != NULL) *w = texture != nil ? [(id<MTLTexture>)texture gpuResourceID]._impl : 0;
 }
 
