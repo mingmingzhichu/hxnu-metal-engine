@@ -134,9 +134,10 @@ TexConst storedCpp(const View& v) {
 
 TexSamp samplerCpp(const Sampling& s) {
     SamplerFields f;
-    // MTLSamplerMinMagFilter: Nearest 0, Linear 1. Bicubic (2) is the TP's own cubic filter, which this chip has
-    // (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic; turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
-    auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
+    // MTLSamplerMinMagFilter: Nearest 0, Linear 1. Bicubic (2) is the TP's own cubic filter: the A640 (a6xx_gen2) has
+    // no has_tex_filter_cubic (that is a6xx_gen4's, as a6xx.xml.h marks A6XX_TEX_CUBIC "a650 only"), so Metal's
+    // bicubic sampler is served as linear here
+    auto filter = [](uint32_t m) { return m == 2 || m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
     f.min = filter(s.min), f.mag = filter(s.mag);
     // MTLSamplerMipFilter: NotMipmapped 0 ("sampled as if it only had a single mipmap level", MTLSampler.h) is Gallium's
     // PIPE_TEX_MIPFILTER_NONE, which sets MIPFILTER_LINEAR_FAR (fd6_texture.cc:279-280; turnip: "disables mipmapping");

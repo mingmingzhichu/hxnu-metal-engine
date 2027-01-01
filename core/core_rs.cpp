@@ -277,7 +277,7 @@ static_assert(sizeof(Span<Range>) == 16 && sizeof(Range) == 40 && sizeof(Shader)
                   offsetof(Draw, viewport) == 344 && offsetof(Draw, is) == 444 && offsetof(Draw, front) == 536,
               "rust/src/draw_packets.rs");
 static_assert(render::kTableFbReadFlushAt == 56 && render::kFbReadFlushValue == 8 && render::kTableVisibilityAt == 96 && render::kVisibilityEndAt == 16 &&
-                  kIbosAt == 1024 && kFsTexturesAt == 4096 && kMaxDrawTextureSlots == 16 && a6xx::kLocNone == 0xff && a6xx::kInstrCacheSize == 127,
+                  kIbosAt == 1024 && kFsTexturesAt == 4096 && kMaxDrawTextureSlots == 16 && a6xx::kLocNone == 0xff && a6xx::kInstrCacheSize == 64,
               "rust/src/draw_packets.rs");
 
 void writeRust(pm4::Stream& stream, pm4::Stream* apart, const Draw& d) {
@@ -761,7 +761,7 @@ static_assert(sizeof(Blit) == 36 && sizeof(Clear) == 24 && sizeof(Body) == 16 &&
               "rust/src/tile_packets.rs");
 static_assert(render::kVscDrawPitch == 0x4000 && render::kVscPrimPitch == 0x20000 && render::kVscSizesBytes == 0x1000 && render::kVscOverflowAt == 0x7f0 &&
                   render::kVscTraceAt == 0x800 && render::kTableBinFlushAt == 76 && render::kBinFlushValue == 12 && render::kTableBlitFlushAt == 72 &&
-                  render::kBlitFlushValue == 11 && a6xx::kNumVscPipes == 32 && a6xx::rbCcuCntlGmem() == 0x3c400000,
+                  render::kBlitFlushValue == 11 && a6xx::kNumVscPipes == 32 && a6xx::rbCcuCntlGmem() == 0x7c400000,
               "rust/src/tile_packets.rs");
 
 void writeRust(pm4::Stream& stream, const Tiles& t) {

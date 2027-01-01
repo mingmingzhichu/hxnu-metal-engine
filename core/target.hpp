@@ -29,7 +29,7 @@ struct Target {
 };
 Target target();
 void setTarget(const Target& t);
-// an Adreno whose registers and tables (a6xx.hpp) are those this engine writes: the a6xx_gen4 single-cluster parts
+// an Adreno whose registers and tables (a6xx.hpp) are those this engine writes: the Adreno 640 (a6xx_gen2)
 bool adrenoServed(uint32_t chip);
 
 }  // namespace gpu::engine

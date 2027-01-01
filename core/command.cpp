@@ -697,9 +697,9 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
 }
 
 namespace {
-// the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
+// the Adreno 640's SP cores and fibers an SP (freedreno_devices.py GPUId(640): num_ccu 2, fibers_per_sp 128 * 4 * 16)
 constexpr uint32_t kSpCores = 2;
-constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
+constexpr uint32_t kFibersPerSp = 128 * 4 * 16;
 }  // namespace
 
 std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
