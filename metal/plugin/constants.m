@@ -134,11 +134,30 @@ hm_function_constants(id function, gpu_constant *out, unsigned max)
 			const void *bytes = NULL;
 			size_t size = 0;
 			dispatch_data_t map = dispatch_data_create_map(script, &bytes, &size);
-			unsigned n = hm_script_constants(bytes, size, out, max);
+			gpu_constant scriptvals[64];
+			unsigned n = hm_script_constants(bytes, size, scriptvals,
+				MIN(max, (unsigned)(sizeof(scriptvals) / sizeof(scriptvals[0]))));
+			unsigned d;
 
 			dispatch_release(map);
 			HM_ONCE("function constants: %s was specialised by a script of %zu bytes giving %u values (the first such function)\n",
 				[[function name] UTF8String], size, n);
+			/* The scalar type table drops the entries it has no size for (a struct, a visible function table,
+			 * the expression types): the script then gives fewer values than the function declares, and the
+			 * compiler folds what it was not told to zero -- the layered icons' texture reads vanished that way
+			 * (one value for 24 declared constants, ntex 0/7, the faded icons). A script that falls short of the
+			 * declared constants is worse than none: take the declared base values, which keep the whole function
+			 * unbroken. A complete script still wins. */
+			d = hm_function_constants_declared(function, out, max);
+			if (n < d) {
+				HM_ONCE("function constants: %s's script gave %u of %u declared values: the base values instead\n",
+					[[function name] UTF8String], n, d);
+				return d;
+			}
+			if (n > max) {
+				n = max;
+			}
+			memcpy(out, scriptvals, n * sizeof(out[0]));
 			return n;
 		}
 	}
