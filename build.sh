@@ -58,7 +58,11 @@ if struct.unpack("<III", h) == (0xfeedfacf, 0x0100000c, 0):
 	"$PACSTRIP" macho "$1" "$1.strip" > /dev/null || { echo "pacstrip refused $1: not an arm64e Mach-O" >&2; exit 1; }
 	mv "$1.strip" "$1"
 }
-export IOS_ARCH=arm64e
+# the architecture follows the linker chosen above: cctools' ld64 links arm64e, while without it (LLVM's ld64.lld,
+# or no ld64 at all) the objects are arm64 with chained fixups and pac_strip names the result arm64e afterwards.
+# Mesa's cross build and the Makefile must agree on it, or the link sees arm64e archives for arm64 symbols.
+case "$DARWIN_LLD" in 0) IOS_ARCH=arm64e ;; *) IOS_ARCH=arm64 ;; esac
+export IOS_ARCH
 mkdir -p "$OBJ"
 "$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
 case ${CACHE_BUILD:-} in
