@@ -44,8 +44,25 @@ XNUDEPS   ?= $(abspath $(DARWIN_TREE))/xnu-deps
 IOS_ARCH  ?= arm64
 -include tools/kernels.mk
 -include tools/compiler.mk
+# The compiled-stage cache's key (compiler/compiler.cpp: kCacheBuild): a hash of the compiler's sources -- compiler.cpp,
+# shader_cache.cpp, the two backends' compile.cpp, the headers they read, the Mesa front end and its patches, and the
+# scripts that copy and build them -- and not of the Mesa archives built from them, nor of when the build was made.
+# The archives differ in bytes between this machine's build and the phone's (and between CI runs), while the phone's
+# cache (var_store) and the image's seed are the same compiler's: host and iOS take the same key, so a seed the host
+# compiles (tools/metal-precompile.py) is found by the plug-in of the same sources, and a rebuild that changed nothing
+# of the compiler keeps both (an edit of a header the compiler reads changes both, as it should).
+# (every list is sorted in the C locale: macOS's and Linux's sort order differ, and the two builds of one commit would
+# take different keys for the same sources)
+CACHE_HEADERS := adreno/a6xx.hpp compiler/compiler.hpp compiler/shader_cache.hpp core/compute.hpp cpu/cpu.hpp core/kernel.hpp core/render.hpp core/target.hpp core/texture.hpp
+CACHE_MESA := $(shell LC_ALL=C find compiler/mesa compiler/air -type f 2>/dev/null | LC_ALL=C sort)
+CACHE_SOURCES := compiler/compiler.cpp compiler/shader_cache.cpp compiler/compile.hpp adreno/compile.cpp cpu/compile.cpp \
+	$(CACHE_HEADERS) tools/mk-mesa.sh tools/compiler.mk tools/kernels.mk $(CACHE_MESA)
+CACHE_BUILD := $(shell cat $(CACHE_SOURCES) 2>/dev/null | tr -d '\r' | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)
 ifneq ($(strip $(MESA)),)
 override CXXFLAGS += -DGPU_MESA $(GPU_MESA_CXXFLAGS)
+ifneq ($(strip $(CACHE_BUILD)),)
+override CXXFLAGS += -DGPU_CACHE_BUILD='"$(CACHE_BUILD)"'
+endif
 HOSTLIBS  += $(GPU_MESA_LIBS)
 HOSTOUT   = out/host-mesa$(if $(SAN),-$(SAN))
 endif
@@ -206,14 +223,12 @@ endif
 ifneq ($(strip $(MESA)),)
 IOS_CXXFLAGS += -DGPU_MESA $(GPU_IOS_MESA_CXXFLAGS)
 IOS_LIBS     += $(GPU_IOS_MESA_LIBS)
-# the compiled-stage cache's key (compiler/compiler.cpp: kCacheBuild): what the compiler is made of -- its source, the
-# driver's headers and the Mesa archives linked in -- and not when it was built, so that a cache kept on the phone
-# across boots (var_store) outlives a rebuild of the plug-in that changed nothing of the compiler
-# (only the headers the compiler uses: with command.hpp, the command buffers', among them, an edit of a pass's bookkeeping
-# emptied the window server's cache as a compiler change would: 361 stages compiled again on the next boot)
-IOS_CACHE_HEADERS := adreno/a6xx.hpp compiler/compiler.hpp core/compute.hpp cpu/cpu.hpp core/kernel.hpp core/render.hpp core/target.hpp core/texture.hpp
-IOS_CACHE_BUILD := $(shell cat compiler/compiler.cpp compiler/shader_cache.cpp compiler/compile.hpp adreno/compile.cpp cpu/compile.cpp $(IOS_CACHE_HEADERS) $(wildcard $(filter %.a,$(GPU_IOS_MESA_LIBS))) 2>/dev/null \
-	| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)
+# the compiled-stage cache's key: the host's (CACHE_BUILD above), a hash of the compiler's sources only -- so the
+# host sweep's seed and the phone's plug-in of one commit take the same key, and a cache kept on the phone across boots
+# (var_store) outlives every rebuild that changed nothing of the compiler. IOS_CACHE_BUILD=KEY still overrides it
+# (build.sh's CACHE_BUILD=).
+IOS_CACHE_HEADERS := $(CACHE_HEADERS)
+IOS_CACHE_BUILD := $(CACHE_BUILD)
 endif
 
 # (what the archive is made with: written when it changes, so that RUST=1 after a build without it is not that build again;

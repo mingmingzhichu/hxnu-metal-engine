@@ -26,6 +26,8 @@ CoreAnimation, UIKit, an application
   in tiles a draw's state is in groups that a tile the draw misses does not read (`adreno/draw_groups.cpp`).
 - **Shaders are kept.** What was compiled goes into a cache on the disk, by the shader and the compiler's version. A shader
   that branches on constants is compiled again for the values it gets, on a thread of its own; the general one draws until then.
+  The image can carry a read-only seed of stages (`GPU_CACHE_SEED`), compiled on the host by `tools/metal-precompile.py` or
+  taken from an earlier boot; the cache key is a hash of the compiler's sources, the same on the host and the phone.
 - **Recording has its own thread.** The caller's thread only takes the draw's arguments down.
 - **Memory is used again.** Freed buffers are kept, 128 MB at most, and colour targets are compressed (UBWC) where the GPU can.
 
@@ -75,7 +77,7 @@ A Mali, a PowerVR or a newer Adreno gets its speed from an executor of its own: 
 | `rust/` | The parts that have moved to Rust, used with `RUST=1` ([its README](rust/README.md)). The POCO X5 Pro runs with them |
 | `helper/` | `gpu-helper`, a program that looks into the shader caches and the logs |
 | `tests/` | The engine's tests (`make test`); `plugin/`, the plug-in's on a Mac; `metal/`, comparisons with a Mac's own GPU; `shaders/` and `fixtures/`, our own shaders and what they compile to |
-| `tools/` | Mesa's builds (`mk-mesa.sh` for the phone, `mk-mesa-host.sh` for this machine), `probe.cpp` for a phone's GPU, `sweep.cpp`, `check-a6xx.py` |
+| `tools/` | Mesa's builds (`mk-mesa.sh` for the phone, `mk-mesa-host.sh` for this machine), `probe.cpp` for a phone's GPU, `sweep.cpp`, `metal-precompile.py` (a stage-cache seed from an image's libraries), `check-a6xx.py` |
 
 ## Through Vulkan
 

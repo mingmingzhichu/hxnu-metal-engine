@@ -10,9 +10,10 @@
 #   RUST=1                 with the parts of the core that are in Rust so far (rust/README.md). No phone has run one yet
 #   GPU_IMAGE_ROOT=DIR     where the plug-in finds its cache and QuartzCore's metallib, when that is not /darwin
 #   CACHE_BUILD=KEY        the compiled stages' key (24 hex digits, `strings Gpu` of the build that made them) in place of the
-#                          one made from the compiler's sources and archives. For a compiler that is the same but for its
-#                          comments or its archives' dates, so that a seed of its stages is found again; with any other
-#                          difference the GPU would run stages of another compiler, so compare the two first
+#                          one made from the compiler's sources (Makefile: CACHE_BUILD -- the same key the host's seed
+#                          build takes, tools/metal-precompile.py). For a source tree that is the same but for something
+#                          outside the hash, so that a seed of its stages is found again; with any other difference the
+#                          GPU would run stages of another compiler, so compare the two first
 set -e
 M=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(dirname "$M")
