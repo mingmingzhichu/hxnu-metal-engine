@@ -37,7 +37,8 @@ State stateOf(const Stage& stage) {
     s.stored = stage.k.numIbos;
     if (stage.kind == kStageVertex) {
         s.as = State::kVertex;
-        s.has = (stage.clipMask != 0 || stage.cullMask != 0 ? State::kClips : 0) | (stage.writesLayer || stage.writesViewport ? State::kPicks : 0);
+        s.has = (stage.clipMask != 0 || stage.cullMask != 0 ? uint32_t(State::kClips) : 0u) |
+                (stage.writesLayer || stage.writesViewport ? uint32_t(State::kPicks) : 0u);
         return s;
     }
     auto is = [](uint32_t reg) { return reg != a6xx::kRegidNone; };
@@ -45,8 +46,9 @@ State stateOf(const Stage& stage) {
     std::copy_n(stage.prefetch, kMaxSamplerPrefetch, s.prefetch);
     s.as = State::kFragment;
     s.colours = stage.numColorOutputs;
-    s.has = (is(stage.stencilRefRegid) || stage.writesStencilref ? State::kStencilRef : 0) | (is(stage.sampleMaskRegid) || stage.writesSmask ? State::kSampleMask : 0) |
-            (is(stage.sampleMaskInRegid) ? State::kReadsMask : 0) | (stage.readsPrimid ? State::kPrimitiveId : 0);
+    s.has = (is(stage.stencilRefRegid) || stage.writesStencilref ? uint32_t(State::kStencilRef) : 0u) |
+            (is(stage.sampleMaskRegid) || stage.writesSmask ? uint32_t(State::kSampleMask) : 0u) |
+            (is(stage.sampleMaskInRegid) ? uint32_t(State::kReadsMask) : 0u) | (stage.readsPrimid ? uint32_t(State::kPrimitiveId) : 0u);
     for (uint32_t i : {a6xx::IJ_PERSP_SAMPLE, a6xx::IJ_PERSP_CENTROID, a6xx::IJ_LINEAR_SAMPLE, a6xx::IJ_LINEAR_CENTROID}) {
         if (a6xx::validReg(stage.ijRegid[i])) s.has |= State::kBarycentrics;
     }

@@ -36,8 +36,9 @@ State stateOf(const Draw& d, uint32_t width, uint32_t height, bool hasStencil) {
     s.countedAt = d.visibilityOffset, s.countedLength = d.visibility != nullptr ? d.visibility->length() : 0;
     s.width = width, s.height = height, s.count = d.vertexCount, s.instances = d.instanceCount;
     s.indexType = d.indexType, s.counting = d.visibilityMode, s.compare = d.depth.compare, s.cull = d.cullMode, s.winding = d.winding;
-    s.is = (d.indexBuffer != nullptr ? State::kIndexed : 0) | (d.indirect != nullptr ? State::kIndirect : 0) | (d.visibility != nullptr ? State::kCounter : 0) |
-           (d.stencil.enabled ? State::kStencil : 0) | (hasStencil ? State::kHasStencil : 0);
+    s.is = (d.indexBuffer != nullptr ? uint32_t(State::kIndexed) : 0u) | (d.indirect != nullptr ? uint32_t(State::kIndirect) : 0u) |
+           (d.visibility != nullptr ? uint32_t(State::kCounter) : 0u) | (d.stencil.enabled ? uint32_t(State::kStencil) : 0u) |
+           (hasStencil ? uint32_t(State::kHasStencil) : 0u);
     for (uint32_t i = 0; i < 2; i++) {
         const StencilFace& f = i == 0 ? d.stencil.front : d.stencil.back;
         s.faces[i][0] = f.compare, s.faces[i][1] = f.stencilFail, s.faces[i][2] = f.depthFail, s.faces[i][3] = f.pass;

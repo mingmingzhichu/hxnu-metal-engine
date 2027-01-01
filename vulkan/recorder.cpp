@@ -324,7 +324,7 @@ bool Recorder::bindTexture(const Kernel& k, const Bindings& b, uint32_t slot, ui
     v.layer = x->rootSlice(), v.layers = x->slices();
     v.usage = stored ? kUsedStorage : kUsedSampled;
     r.object = device_.view(*i, v);
-    touch(i, v.level, v.levels, v.layer, v.layers, uint8_t(Device::kWanted | (stored && t.write ? Device::kWritten : 0)));
+    touch(i, v.level, v.levels, v.layer, v.layers, uint8_t(Device::kWanted | (stored && t.write ? uint32_t(Device::kWritten) : 0u)));
     bounds_.push_back(r);
     return true;
 }
@@ -575,7 +575,7 @@ bool Recorder::copyRows(const render::RowsCopy& c, const Texture& t, bool intoTe
     r.image = i->id(), r.level = t.rootLevel() + c.level, r.layers = r.depth = 1;
     r.rowBytes = c.bytesPerRow, r.at = Rect{c.at.x, c.at.y, c.at.w, c.at.h};
     const uint32_t slice = t.rootSlice() + c.at.slice;
-    touch(i, r.level, 1, slice, c.depth, uint8_t((all ? Device::kReplaced : Device::kWanted) | (intoTexture ? Device::kWritten : 0)));
+    touch(i, r.level, 1, slice, c.depth, uint8_t((all ? uint32_t(Device::kReplaced) : uint32_t(Device::kWanted)) | (intoTexture ? uint32_t(Device::kWritten) : 0u)));
     for (uint32_t z = 0; z < c.depth; z++) {
         RowsRecord one = r;
         (i->is3d() ? one.z : one.layer) = slice + z;
