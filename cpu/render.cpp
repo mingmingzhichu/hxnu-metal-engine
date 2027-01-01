@@ -837,7 +837,7 @@ bool Recorder::draw(const Program& program, const RenderPass& pass, const Draw& 
         o = How{};
         for (uint32_t c = 0; c < 4; c++) o.channels |= (b.writeMask & (8u >> c)) != 0 ? 1u << c : 0;
         o.is = (b.enabled ? uint32_t(How::kOn) : 0u) | (shortWays() ? 0u : uint32_t(How::kLong));
-        o.range = range == ColorRange::kUnorm ? How::kUnorm : range == ColorRange::kSnorm ? How::kSnorm : How{};
+        o.range = range == ColorRange::kUnorm ? How::kUnorm : range == ColorRange::kSnorm ? How::kSnorm : 0u;
         o.rgbOp = b.rgbOp, o.alphaOp = b.alphaOp, o.srcRgb = b.srcRgb, o.dstRgb = b.dstRgb, o.srcAlpha = b.srcAlpha, o.dstAlpha = b.dstAlpha;
         memcpy(o.constant, d.blendColor, sizeof o.constant);
         j->written |= 1u << i;
