@@ -11,7 +11,7 @@ State stateOf(const Kernel& k, const uint32_t* groups, const uint32_t local[3], 
     State s{};
     for (uint32_t i = 0; i < 3; i++) s.groups[i] = groups != nullptr ? groups[i] : 0, s.local[i] = local[i], s.fixed[i] = k.localSize[i];
     s.shared = std::max(k.sharedSize, b.sharedBytes);
-    s.is = (groups == nullptr ? uint32_t(State::kIndirect) : 0u) | (k.localSizeVariable ? 0u : uint32_t(State::kFixed));
+    s.is = (groups == nullptr ? State::kIndirect : 0) | (k.localSizeVariable ? 0 : State::kFixed);
     return s;
 }
 

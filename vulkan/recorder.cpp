@@ -203,7 +203,7 @@ bool Recorder::begin(const RenderPass& pass, uint32_t inputs, std::string* why) 
         targets_[i] = 0;
         if (a.texture == nullptr) continue;
         AttachmentRecord& r = p.color[i];
-        if (!attach(*a.texture, a.level, a.slice, a.load != LoadAction::kLoad, inputs >> i & 1 ? uint32_t(kUsedInput) : 0u, &r.view)) return false;
+        if (!attach(*a.texture, a.level, a.slice, a.load != LoadAction::kLoad, inputs >> i & 1 ? kUsedInput : 0, &r.view)) return false;
         targets_[i] = r.view;
         p.samples = a.texture->samples();
         r.load = Load(uint32_t(a.load)), r.store = a.store == StoreAction::kStore;
@@ -324,7 +324,7 @@ bool Recorder::bindTexture(const Kernel& k, const Bindings& b, uint32_t slot, ui
     v.layer = x->rootSlice(), v.layers = x->slices();
     v.usage = stored ? kUsedStorage : kUsedSampled;
     r.object = device_.view(*i, v);
-    touch(i, v.level, v.levels, v.layer, v.layers, uint8_t(Device::kWanted | (stored && t.write ? uint32_t(Device::kWritten) : 0u)));
+    touch(i, v.level, v.levels, v.layer, v.layers, uint8_t(Device::kWanted | (stored && t.write ? Device::kWritten : 0)));
     bounds_.push_back(r);
     return true;
 }
@@ -347,7 +347,7 @@ const Shader* Recorder::stage(const Kernel& k, const Bindings& b, ShaderOptions*
             o->textures[i].format = imageFormatOf(PixelFormat::kRGBA8Unorm) | kTurned;
             continue;
         }
-        const uint32_t any = (t.read ? uint32_t(kNeedsAnyFormatRead) : 0u) | (t.write ? uint32_t(kNeedsAnyFormatWritten) : 0u);
+        const uint32_t any = (t.read ? kNeedsAnyFormatRead : 0) | (t.write ? kNeedsAnyFormatWritten : 0);
         if (t.kind != kTexImage || (any & ~caps.has) == 0) continue;
         if (of < b.textures.size() && b.textures[of] != nullptr) o->textures[i].format = imageFormatOf(b.textures[of]->format());
     }
@@ -575,7 +575,7 @@ bool Recorder::copyRows(const render::RowsCopy& c, const Texture& t, bool intoTe
     r.image = i->id(), r.level = t.rootLevel() + c.level, r.layers = r.depth = 1;
     r.rowBytes = c.bytesPerRow, r.at = Rect{c.at.x, c.at.y, c.at.w, c.at.h};
     const uint32_t slice = t.rootSlice() + c.at.slice;
-    touch(i, r.level, 1, slice, c.depth, uint8_t((all ? uint32_t(Device::kReplaced) : uint32_t(Device::kWanted)) | (intoTexture ? uint32_t(Device::kWritten) : 0u)));
+    touch(i, r.level, 1, slice, c.depth, uint8_t((all ? Device::kReplaced : Device::kWanted) | (intoTexture ? Device::kWritten : 0)));
     for (uint32_t z = 0; z < c.depth; z++) {
         RowsRecord one = r;
         (i->is3d() ? one.z : one.layer) = slice + z;

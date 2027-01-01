@@ -674,7 +674,7 @@ struct Selector {
             if (d->num_components > 1) setFloat(d, 1, y);
             return;
         }
-        uint32_t flagsOf = dim << kTexDimShift | (t->is_array ? uint32_t(kTexArray) : 0u) | (t->is_shadow ? uint32_t(kTexShadow) : 0u);
+        uint32_t flagsOf = dim << kTexDimShift | (t->is_array ? kTexArray : 0) | (t->is_shadow ? kTexShadow : 0);
         const bool fragment = nir->info.stage == MESA_SHADER_FRAGMENT;
         switch (t->op) {
         case nir_texop_tex: flagsOf |= fragment ? kTexSample : kTexLevel; break;

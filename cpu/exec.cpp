@@ -45,19 +45,6 @@ inline float fused(float a, float b, float c) { return __builtin_fmaf(a, b, c); 
 
 #define LANES for (uint32_t i = 0; i < kLanes; i++)
 
-// bit reversal as the GPU's BREM/bit-count unit does it; GCC before 14 has no __builtin_bitreverse32
-inline uint32_t bitReverse32(uint32_t v) {
-#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 14)
-    return __builtin_bitreverse32(v);
-#else
-    v = ((v & 0x55555555u) << 1) | ((v >> 1) & 0x55555555u);
-    v = ((v & 0x33333333u) << 2) | ((v >> 2) & 0x33333333u);
-    v = ((v & 0x0f0f0f0fu) << 4) | ((v >> 4) & 0x0f0f0f0fu);
-    v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
-    return (v << 16) | (v >> 16);
-#endif
-}
-
 inline uint32_t bitsOf(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -554,7 +541,7 @@ bool runCpp(Batch& b) {
         UUU(kImulHigh, uint32_t(uint64_t(int64_t(int32_t(a[i])) * int32_t(c[i])) >> 32))
         UUU(kUmulHigh, uint32_t(uint64_t(a[i]) * c[i] >> 32))
         UU(kBitCount, uint32_t(__builtin_popcount(a[i])))
-        UU(kBitReverse, bitReverse32(a[i]))
+        UU(kBitReverse, __builtin_bitreverse32(a[i]))
         UU(kUfindMsb, a[i] == 0 ? ~0u : 31u - uint32_t(__builtin_clz(a[i] | 0)))
         case kIfindMsb: {
             uint32_t* __restrict d = D(1);

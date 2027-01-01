@@ -75,9 +75,7 @@ bool prefersTilesCpp(Times& t) {
 }
 
 void timedCpp(Times& t, bool tiles, double us) {
-#if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF        // (the Rust has no fused multiply either: the same average to the bit)
-#endif
     if (!(us > 0)) return;
     double& average = t.us[tiles];
     // (a time under half the average takes its place: what a pass costs has a floor and its odd times lie above it -- the

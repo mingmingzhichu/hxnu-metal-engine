@@ -21,7 +21,7 @@ CXX       ?= c++
 CXXFLAGS  ?= -O2 -g
 # `override`: a CXXFLAGS given on the command line replaces the variable, and the flags below used to go with it
 # (make test CXXFLAGS=-O1 then found no headers)
-override CXXFLAGS += -std=c++17 -ffp-contract=off -Wall -Wextra -Werror -Iinclude -I.
+override CXXFLAGS += -std=c++17 -Wall -Wextra -Werror -Iinclude -I.
 SAN       ?=
 ifneq ($(SAN),)
 override CXXFLAGS += -fsanitize=$(SAN) -fno-omit-frame-pointer
