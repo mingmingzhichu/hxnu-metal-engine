@@ -203,7 +203,7 @@ bool Recorder::begin(const RenderPass& pass, uint32_t inputs, std::string* why) 
         targets_[i] = 0;
         if (a.texture == nullptr) continue;
         AttachmentRecord& r = p.color[i];
-        if (!attach(*a.texture, a.level, a.slice, a.load != LoadAction::kLoad, inputs >> i & 1 ? kUsedInput : 0, &r.view)) return false;
+        if (!attach(*a.texture, a.level, a.slice, a.load != LoadAction::kLoad, inputs >> i & 1 ? uint32_t(kUsedInput) : 0u, &r.view)) return false;
         targets_[i] = r.view;
         p.samples = a.texture->samples();
         r.load = Load(uint32_t(a.load)), r.store = a.store == StoreAction::kStore;
@@ -347,7 +347,7 @@ const Shader* Recorder::stage(const Kernel& k, const Bindings& b, ShaderOptions*
             o->textures[i].format = imageFormatOf(PixelFormat::kRGBA8Unorm) | kTurned;
             continue;
         }
-        const uint32_t any = (t.read ? kNeedsAnyFormatRead : 0) | (t.write ? kNeedsAnyFormatWritten : 0);
+        const uint32_t any = (t.read ? uint32_t(kNeedsAnyFormatRead) : 0u) | (t.write ? uint32_t(kNeedsAnyFormatWritten) : 0u);
         if (t.kind != kTexImage || (any & ~caps.has) == 0) continue;
         if (of < b.textures.size() && b.textures[of] != nullptr) o->textures[i].format = imageFormatOf(b.textures[of]->format());
     }
