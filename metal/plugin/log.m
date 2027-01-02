@@ -7,12 +7,11 @@
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
-static int hm_print_fd = -1;    /* where hm_print writes: stderr or the console */
-
-/* To stderr, as one write: a launchd job's stderr is the console (mkjobs.py sets StandardErrorPath) and its
- * stdout is nowhere, so the window server's lines -- the client this plug-in is for -- reached no log while they went
- * to stdout; one write keeps two threads' lines from interleaving. Flushed every time for the same reason as before:
- * the processes that reach a refusal are the ones that then abort, and a line not written dies with them. */
+/* To the console, as one write: the window server's lines -- the client this plug-in is for -- reached no log while
+ * they went to stdout, and a job of Apple's own stock list has no stderr on the console either (stockjobs.py without
+ * --console leaves it /dev/null). So the line goes to /dev/console, unless stderr is the console already. One write
+ * keeps two threads' lines from interleaving. Flushed every time for the same reason as before: the processes that
+ * reach a refusal are the ones that then abort, and a line not written dies with them. */
 void
 hm_print(const char *fmt, ...)
 {
@@ -30,22 +29,21 @@ hm_print(const char *fmt, ...)
 		line[sizeof(line) - 2] = '\n';   /* (cut: the line still ends where a line ends) */
 	}
 	va_end(ap);
-	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
-	 * libdarwin.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
 	{
-		int fd = hm_print_fd;
+		static int console_fd = -2;
+		int fd = 2;
 
-		if (fd < 0) {
-			struct stat err, null;
+		if (console_fd == -2) {
+			console_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+		}
+		if (console_fd >= 0) {
+			struct stat err, con;
 
-			fd = 2;
-			if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev) {
-				int console = open("/dev/console", O_WRONLY | O_NOCTTY);
-
-				if (console >= 0) fd = console;
+			fd = console_fd;
+			if (fstat(2, &err) == 0 && fstat(console_fd, &con) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == con.st_rdev) {
+				fd = 2;     /* (stderr is the console itself: said once) */
 			}
 		}
-		hm_print_fd = fd;
 		(void)!write(fd, line, strlen(line));
 	}
 }
