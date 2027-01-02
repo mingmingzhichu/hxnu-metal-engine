@@ -25,7 +25,11 @@ hm_spec_process_excluded(void)
 	if (excluded < 0) {
 		const char *name = getprogname();
 
-		excluded = name != NULL && strcmp(name, "iconservicesagent") == 0;
+		/* (boot-arg metal_spec_icons: let iconservicesagent's uber shaders specialise per buffer content too.  The
+		 * old engine needed it from the first draw: its icons' fa16dhipa4, drawn before the buffer's content was
+		 * seen, was compiled with no function constants and the texture reads folded away (the faded icons); this
+		 * engine names the icon process out of that path) */
+		excluded = name != NULL && strcmp(name, "iconservicesagent") == 0 && !hm_boot_arg_set("metal_spec_icons");
 	}
 	return excluded != 0;
 }
