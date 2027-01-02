@@ -156,9 +156,10 @@ pub fn start(w: &mut Words, width: u32, height: u32, border: u64, what: u32) {
         w.event(Event::InvalidateColour);
         w.event(Event::InvalidateDepth);
         w.event(Event::CacheInvalidate);
+        // (also on a quick start: a surface or texture memory used again is read as it was otherwise)
+        w.reg(a6xx::HLSQ_INVALIDATE_CMD, a6xx::INVALIDATE_ALL);
+        w.wait_for_idle();
         if !on(starts::QUICK) {
-            w.reg(a6xx::HLSQ_INVALIDATE_CMD, a6xx::INVALIDATE_ALL);
-            w.wait_for_idle();
             w.table(&a6xx::STATIC);
             w.command(a6xx::CP_SET_DRAW_STATE, [a6xx::DISABLE_ALL_GROUPS, 0, 0]);
             w.table(&a6xx::STATIC_AFTER);

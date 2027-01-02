@@ -92,6 +92,10 @@ pub fn write(w: &mut impl Sink, d: &Dispatch) {
     if is(dispatches::DROPS_LOADS) {
         w.reg(a6xx::HLSQ_INVALIDATE_CMD, 0xff);
     }
+    // (the table is a piece used again, its descriptors just written: forgotten before anything is loaded from it)
+    if is(dispatches::INVALIDATES) {
+        w.event(Event::CacheInvalidate); // (and what the processor or a copy wrote last is what the kernel reads)
+    }
     program(w, d);
     if let Ok(to) = u32::try_from(d.params) {
         // (Mesa's struct ir3_driver_params_cs; the threads of a wave, and that number's logarithm)
@@ -111,9 +115,6 @@ pub fn write(w: &mut impl Sink, d: &Dispatch) {
     }
     if d.indirect != 0 {
         read_counts(w, d);
-    }
-    if is(dispatches::INVALIDATES) {
-        w.event(Event::CacheInvalidate); // (what the processor or a copy wrote last is what the kernel reads)
     }
     if is(dispatches::MARKER) {
         w.command(a6xx::CP_SET_MARKER, [a6xx::COMPUTE]);

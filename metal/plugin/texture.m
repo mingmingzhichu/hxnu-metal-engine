@@ -10,6 +10,18 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 @implementation GpuTexture
 
 - (BOOL)darwinMemoryless { return _memoryless; }
+- (BOOL)darwinMemorylessSampled { return _memorylessSampled || (_parent != nil && [_parent darwinMemorylessSampled]); }
+
+/* A texture bound early (an argument buffer, -useResource:, an encoder made before a widget finished) has to be the
+ * surface as it is when the work that reads it is encoded: bound while WidgetRenderer's white placeholder was current
+ * and refreshed only then, it stayed white until something redrew the screen. Also remembers that a memoryless texture
+ * is read after its pass, so that a later pass stores it. */
+- (void)darwinNoteRead
+{
+	_memorylessSampled = YES;
+	[_parent darwinNoteRead];
+	[self darwinRefreshShadow];
+}
 
 - (void)darwinKeepMemoryAs:(const unsigned *)shape
 {
@@ -327,12 +339,16 @@ HM_REFUSES_OUT_LOUD
 		[_parent darwinRefreshShadow];   /* the rows a view reads are its parent's, copy included */
 		return;
 	}
-	uint32_t seed;
-
-	if (!_shadow || _iosurface == NULL || (seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed) {
+	if (!_shadow || _iosurface == NULL || IOSurfaceGetSeed(_iosurface) == _shadowSeed) {
 		return;
 	}
-	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+	@synchronized(self) {
+	/* a writer that finishes while the copy runs leaves it half old, and no later frame may come to fix it: copied
+	 * again while the seed moves, three times at most (a surface written all the time is taken at the next read) */
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+	const uint32_t seed = IOSurfaceGetSeed(_iosurface);
+
+	if (seed == _shadowSeed || IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
 		return;
 	}
 	const double began = hm_now();
@@ -356,6 +372,11 @@ HM_REFUSES_OUT_LOUD
 	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 	_shadowSeed = seed;
 	hm_fps_shadow(YES, hm_now() - began);
+	if (IOSurfaceGetSeed(_iosurface) == seed) {
+		return;
+	}
+	}
+	}
 }
 
 - (void)darwinSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane

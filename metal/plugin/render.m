@@ -672,6 +672,9 @@
        indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
       baseInstance:(NSUInteger)baseInstance
 {
+	/* bound before its surface finished: the copy as it is now (a compare of seeds when nothing moved) */
+	for (unsigned i = 0; i < _fsHighestTexture; i++) [_fsTextures[i] darwinRefreshShadow];
+	for (unsigned i = 0; i < _vsHighestTexture; i++) [_vsTextures[i] darwinRefreshShadow];
 	const double began = hm_fps_on() ? hm_now() : 0;
 	uint64_t tpidr = 0;
 
@@ -1141,12 +1144,22 @@
 	(void)resources; (void)count; (void)after; (void)before;
 	gpu_cb_barrier([self darwinCb]);
 }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resource; (void)usage; (void)stages; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+/* (residency is by construction, but it is also the one word there is about a texture reached through an argument
+ * buffer: its copy is refreshed here, or the draw samples what the surface held when it was encoded) */
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if ([resource isKindOfClass:[GpuTexture class]]) [(GpuTexture *)resource darwinNoteRead];
+	(void)usage;
+}
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { [self useResource:resource usage:usage]; (void)stages; }
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
 {
-	(void)resources; (void)count; (void)usage; (void)stages;
+	[self useResources:resources count:count usage:usage];
+	(void)stages;
 }
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }

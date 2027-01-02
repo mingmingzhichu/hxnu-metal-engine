@@ -286,6 +286,7 @@ enum hm_counted { HM_IN_GROUPS, HM_IN_THREADS };
 		offsets[i] = _offsets[i];
 	}
 	for (unsigned i = 0; i < _highestTexture; i++) {
+		[_textures[i] darwinRefreshShadow];
 		textures[i] = _textures[i] != nil ? [_textures[i] darwinTexture] : NULL;
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
@@ -342,8 +343,15 @@ enum hm_counted { HM_IN_GROUPS, HM_IN_THREADS };
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; }
 - (void)updateFence:(id)fence  { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if ([resource isKindOfClass:[GpuTexture class]]) [(GpuTexture *)resource darwinNoteRead];
+	(void)usage;
+}
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 

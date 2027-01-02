@@ -330,6 +330,7 @@ void hm_heap_part_end(struct hm_heap_part *part);
 	MTLTextureUsage _usage;             /* what gpu was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
+	BOOL _memorylessSampled;            /* ...but read after one once: its store is honoured from then on */
 	BOOL _poolable;                     /* ... and made by gpu_texture_new_levels: its memory goes to hm_memoryless_give */
 	unsigned _shape[5];                 /* ... its type, format, width, height and levels there */
 	BOOL _allowGPUOptimizedContents;    /* the descriptor's word; the layout is linear either way */
@@ -384,6 +385,8 @@ void hm_heap_part_end(struct hm_heap_part *part);
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/gpu-cache"     /* the same, baked into the image (read-only) */
 - (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)darwinRefreshShadow;
+- (void)darwinNoteRead;           /* work being encoded reads it: its copy as the surface is now, its store kept */
+- (BOOL)darwinMemorylessSampled;
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)darwinStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)darwinMemoryless;         /* asked for with MTLStorageModeMemoryless */
@@ -849,7 +852,7 @@ struct hm_color_resolve { GpuTexture *from, *to; unsigned level, slice; };
  * With the device the text is there from the first frames (with the static groups off: -[GpuCommandBuffer initWithDarwinQueue:]).
  */
 #ifndef HM_SHOWN     /* (a test of this plug-in on a Mac names itself, and a cache of its own above) */
-#define HM_SHOWN        "iconservicesagent,Weather,Maps,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator,chronod,InputUI,ScreenshotServicesService,assistivetouchd"
 #endif
 struct hm_memoryless_stat {
 	unsigned made, again;           /* for metal_fps: memoryless textures given new memory, and given kept memory */

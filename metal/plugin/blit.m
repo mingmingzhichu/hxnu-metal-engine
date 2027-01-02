@@ -34,7 +34,7 @@ hm_blit_texture(gpu_cb *cb, id object, const char *what)
 		return NULL;
 	}
 	/* (a surface read through a copy: the copy as the surface is now) */
-	[(GpuTexture *)object darwinRefreshShadow];
+	[(GpuTexture *)object darwinNoteRead];
 	return [(GpuTexture *)object darwinTexture];
 }
 

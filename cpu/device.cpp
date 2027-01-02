@@ -216,15 +216,18 @@ void setMostThreads(uint32_t most) {
 
 uint32_t threadsNow() {
     bool (*const given)(Heat*) = gThermometer;
-    const uint32_t asked = gMost, most = asked != 0 ? std::min(asked, workers()) : minds() ? usualThreads(workers()) : workers();
-    if (given == nullptr && !minds()) return most;
+    const uint32_t asked = gMost, limit = asked != 0 ? std::min(asked, workers()) : workers();
+    if (given == nullptr && !minds()) return limit;
+    const uint32_t start = asked != 0 || !minds() ? limit : usualThreads(limit);
     uint32_t n = gThreads;
     const int64_t t = now();
     if (n == 0 || given != nullptr || t - gLooked >= 1000000000) {
         gLooked = t;
         Heat h;
         (given != nullptr ? given : kernelsThermometer)(&h);
-        n = threadsFor(h, n == 0 ? most : n, most);
+        // If metal_threads=N was explicitly set and no kernel thermometer is active (e.g. GSI), honour the request.
+        if (asked != 0 && !h.known && given == nullptr) n = limit;
+        else n = threadsFor(h, n == 0 ? start : n, limit);
         gThreads = n;
     }
     return n;

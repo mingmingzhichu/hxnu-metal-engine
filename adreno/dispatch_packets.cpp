@@ -44,6 +44,11 @@ void writeCpp(pm4::Stream& stream, const Dispatch& d) {
                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
     }
+    // (the table is a piece used again, its descriptors just written: forgotten before anything is loaded from it)
+    if (is(Dispatch::kInvalidates)) {
+        // and what the CPU or a blit wrote last is what the kernel reads
+        event(stream, CACHE_INVALIDATE);
+    }
     reg(stream, REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constants));
     {
         uint32_t v[2] = {spCsConfig(k.buffers, k.samplers, d.samplerStates), k.instructions};   // SP_CS_CONFIG, SP_CS_INSTRLEN
@@ -126,10 +131,6 @@ void writeCpp(pm4::Stream& stream, const Dispatch& d) {
         stream.waitForIdle();
         if (d.counts >= 0) loadFrom(stream, kCompute.load, ST6_CONSTANTS, kCompute.block, uint32_t(d.counts), 1, d.table + compute::kTableIndirectAt);
         if (d.params >= 0) loadFrom(stream, kCompute.load, ST6_CONSTANTS, kCompute.block, uint32_t(d.params), 1, d.table + compute::kTableIndirectAt + 16);
-    }
-    if (is(Dispatch::kInvalidates)) {
-        // what the CPU or a blit wrote last is what the kernel reads
-        event(stream, CACHE_INVALIDATE);
     }
     if (is(Dispatch::kMarker)) {
         uint32_t w = setMarker0(RM6_COMPUTE);

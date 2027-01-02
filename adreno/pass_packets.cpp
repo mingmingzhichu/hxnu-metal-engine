@@ -55,6 +55,9 @@ void startCpp(pm4::Stream& stream, uint32_t w, uint32_t h, uint64_t border, uint
         event(stream, PC_CCU_INVALIDATE_COLOR);
         event(stream, PC_CCU_INVALIDATE_DEPTH);
         event(stream, CACHE_INVALIDATE);
+        // (also on a quick start: a surface or texture memory used again is read as it was otherwise)
+        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
+        stream.waitForIdle();
     }
     // 2. RB_CCU_CNTL for sysmem after a WFI ("isn't pipelined", tu_cmd_buffer.cc:373-377; fd6_emit.cc:828 "early a6xx
     // needed this"): 0x10000000 in both witnesses (rbCcuCntlSysmem); bit 2, CONCURRENT_RESOLVE, is what darwin's kernel

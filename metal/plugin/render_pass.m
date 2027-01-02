@@ -245,7 +245,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct gpu_render_pass *pass, Gp
 			/* A memoryless texture is not kept past its pass, whatever the store action says: in GMEM it is not
 			 * stored. CoreAnimation's main pass has two (RGBA16Float and its path mask, R32Float) and stores both,
 			 * 12 bytes a pixel, 18 MB a frame out of the tiles for nothing */
-			if ([(GpuTexture *)t darwinMemoryless] && store != 0 && (hm_gmem_off() & 4096) == 0) {   /* (4096: stored) */
+			if ([(GpuTexture *)t darwinMemoryless] && ![(GpuTexture *)t darwinMemorylessSampled] && store != 0 && (hm_gmem_off() & 4096) == 0) {   /* (4096: stored) */
 				HM_ONCE("a memoryless colour attachment asked to be stored: not stored, as Gpu keeps nothing of one past its pass\n");
 				store = 0;
 			}
@@ -375,7 +375,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct gpu_render_pass *pass, Gp
 		pass->depth_store_action = hm_depth_store([da storeAction], resolved);
 		/* (a memoryless depth is not kept past its pass, whatever its store action: in tiles it lives in its bin alone --
 		 * but for a resolve, which reads its samples after the pass) */
-		if ([(GpuTexture *)depth darwinMemoryless] && !resolved && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
+		if ([(GpuTexture *)depth darwinMemoryless] && ![(GpuTexture *)depth darwinMemorylessSampled] && !resolved && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_depth = [da clearDepth];
 	}
 	if (stencil != nil) {
@@ -389,7 +389,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct gpu_render_pass *pass, Gp
 		if (resolved && pass->depth != NULL && [sa stencilResolveFilter] == MTLMultisampleStencilResolveFilterDepthResolvedSample) {
 			pass->depth_store_action = (unsigned)MTLStoreActionStore;
 		}
-		if ([(GpuTexture *)stencil darwinMemoryless] && !resolved && (hm_gmem_off() & 4096) == 0) pass->stencil_store_action = (unsigned)MTLStoreActionDontCare;
+		if ([(GpuTexture *)stencil darwinMemoryless] && ![(GpuTexture *)stencil darwinMemorylessSampled] && !resolved && (hm_gmem_off() & 4096) == 0) pass->stencil_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_stencil = [sa clearStencil] & 0xff;
 	}
 	/* (metal_fps: each new shape of a multisample or depth pass said once, 16 of them -- what a pass in tiles would load,
@@ -510,8 +510,9 @@ hm_shadow_bound(id t, id<MTLCommandBuffer> cb)
 {
 	if ([(GpuTexture *)t darwinIsShadow] && ([(id<MTLTexture>)t usage] & MTLTextureUsageShaderWrite) != 0) {
 		hm_shadow_target(t, cb);
+		[(GpuTexture *)t darwinNoteRead];
 	} else {
-		[(GpuTexture *)t darwinRefreshShadow];
+		[(GpuTexture *)t darwinNoteRead];
 	}
 }
 
@@ -523,6 +524,11 @@ hm_shadow_bound(id t, id<MTLCommandBuffer> cb)
 void
 hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
+	/* a depth or stencil surface read through a copy: a Load read the copy as it was first made */
+	hm_shadow_target([[d depthAttachment] texture], cb);
+	if ([[d stencilAttachment] texture] != [[d depthAttachment] texture]) {
+		hm_shadow_target([[d stencilAttachment] texture], cb);
+	}
 	for (NSUInteger i = 0; i < 8; i++) {
 		MTLRenderPassColorAttachmentDescriptor *c = [[d colorAttachments] objectAtIndexedSubscript:i];
 		MTLStoreAction a = [c storeAction];
